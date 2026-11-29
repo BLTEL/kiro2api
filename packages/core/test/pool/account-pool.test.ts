@@ -9,7 +9,7 @@ import {
   extractRootKey,
   RetryExecutor,
 } from '../../src/kiro/retry-executor.js';
-import { SingleTokenManager } from '../../src/kiro/token-manager.js';
+import { RefreshTokenInvalidError, SingleTokenManager } from '../../src/kiro/token-manager.js';
 import type { Config } from '../../src/model/config.js';
 import { AccountPool, extraQuotaOf } from '../../src/pool/account-pool.js';
 import { AccountStore, emptyStats, type StoredAccount } from '../../src/pool/account-store.js';
@@ -153,11 +153,12 @@ describe('AccountPool selection', () => {
     pool.reportOutcome('a', { kind: 'unauthorized' });
     pool.reportOutcome('b', { kind: 'quota_exhausted' });
 
+    // `a` is cooling for 10 min (600 s), `b` starts its quota probe back-off at 5 min (300 s).
     const err = await pool.acquireContext().catch((e) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect(err.kind).toMatchObject({ kind: 'rate_limited', status: 429 });
-    expect(err.kind.retryAfterSeconds).toBeGreaterThan(500);
-    expect(err.kind.retryAfterSeconds).toBeLessThanOrEqual(600);
+    expect(err.kind.retryAfterSeconds).toBeGreaterThan(250);
+    expect(err.kind.retryAfterSeconds).toBeLessThanOrEqual(300);
   });
 
   it('skips disabled accounts and re-enabling clears the cooldown', async () => {
@@ -338,7 +339,7 @@ describe('AccountPool quota refresh', () => {
 });
 
 describe('AccountPool quota auto-disable / auto re-enable', () => {
-  const HOUR = 3_600_000;
+  const MIN = 60_000;
   const usage = (current: number, limit: number, resetSec?: number) => ({
     ...(resetSec !== undefined ? { nextDateReset: resetSec } : {}),
     usageBreakdownList: [
@@ -390,15 +391,15 @@ describe('AccountPool quota auto-disable / auto re-enable', () => {
     expect((await pool.acquireContext()).accountId).toBe('b');
   });
 
-  it('a request rejected for quota disables at once, with the 6 h fallback when the query fails', async () => {
+  it('a request rejected for quota disables at once, with a 5 min initial fallback when the query fails', async () => {
     const { pool } = makePool(['a', 'b']);
     const t0 = Date.now();
     pool.reportOutcome('a', { kind: 'quota_exhausted' });
     expect(view(pool, 'a')?.enabled).toBe(false);
     await pool.settleQuotaChecks(); // the query rejects (beforeEach stub)
     const at = Date.parse(view(pool, 'a')?.autoEnableAt ?? '');
-    expect(at).toBeGreaterThanOrEqual(t0 + 6 * HOUR);
-    expect(at).toBeLessThanOrEqual(Date.now() + 6 * HOUR);
+    expect(at).toBeGreaterThanOrEqual(t0 + 5 * MIN);
+    expect(at).toBeLessThanOrEqual(Date.now() + 5 * MIN);
   });
 
   it('a request rejected for quota takes the reset time from the upstream query', async () => {
@@ -486,6 +487,126 @@ describe('AccountPool quota auto-disable / auto re-enable', () => {
     pool.reportOutcome('a', { kind: 'capacity', model: 'opus', retryAfterSeconds: 5 });
     expect(view(pool, 'a')).toMatchObject({ enabled: true, status: 'ok' });
     expect(view(pool, 'a')?.autoEnableAt).toBeUndefined();
+  });
+
+  it('probes upstream quota BEFORE enabling: stays disabled while checking, on error, and backs off 5 -> 10 -> 15 min', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const reset = Math.floor(Date.now() / 1000) + 3_600;
+    const spy = quotaSpy().mockResolvedValue(usage(50, 50, reset));
+    await pool.refreshQuota('a');
+
+    // Hold the probe response in flight to verify the account is NOT enabled prematurely.
+    let resolveProbe!: (v: ReturnType<typeof usage>) => void;
+    spy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const t1 = reset * 1000 + 1;
+    const sweepPromise = pool.sweepAutoEnable(t1);
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect((await pool.acquireContext()).accountId).toBe('b');
+
+    // Upstream hasn't rolled over yet and gave no future reset -> 5 min back-off.
+    resolveProbe(usage(50, 50, reset));
+    await sweepPromise;
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect(Date.parse(view(pool, 'a')?.autoEnableAt ?? '')).toBe(t1 + 5 * MIN);
+
+    // Next probe fails (network error) -> stays disabled, backs off 10 min.
+    const t2 = t1 + 5 * MIN;
+    spy.mockRejectedValueOnce(new Error('upstream timeout'));
+    await pool.sweepAutoEnable(t2);
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect(Date.parse(view(pool, 'a')?.autoEnableAt ?? '')).toBe(t2 + 10 * MIN);
+
+    // Next probe fails again -> backs off 15 min (capped).
+    const t3 = t2 + 10 * MIN;
+    spy.mockRejectedValueOnce(new Error('upstream 503'));
+    await pool.sweepAutoEnable(t3);
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect(Date.parse(view(pool, 'a')?.autoEnableAt ?? '')).toBe(t3 + 15 * MIN);
+
+    // Subsequent failure stays capped at 15 min.
+    const t4 = t3 + 15 * MIN;
+    spy.mockRejectedValueOnce(new Error('upstream 503'));
+    await pool.sweepAutoEnable(t4);
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect(Date.parse(view(pool, 'a')?.autoEnableAt ?? '')).toBe(t4 + 15 * MIN);
+
+    // Finally upstream reports credits available -> enabled cleanly.
+    const t5 = t4 + 15 * MIN;
+    spy.mockResolvedValueOnce(usage(0, 50, reset + 30 * 86_400));
+    await pool.sweepAutoEnable(t5);
+    expect(view(pool, 'a')).toMatchObject({ enabled: true, status: 'ok', autoEnableAt: undefined });
+  });
+
+  it('caps snapshot conflict re-probe to 5 -> 10 -> 15 min instead of 6 h', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const farReset = Math.floor(Date.now() / 1000) + 10 * 3_600;
+    quotaSpy().mockResolvedValue(usage(49, 50, farReset));
+    const t0 = Date.now();
+    pool.reportOutcome('a', { kind: 'quota_exhausted' });
+    await pool.settleQuotaChecks();
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    const at = Date.parse(view(pool, 'a')?.autoEnableAt ?? '');
+    expect(at).toBeGreaterThanOrEqual(t0 + 5 * MIN);
+    expect(at).toBeLessThanOrEqual(Date.now() + 5 * MIN);
+  });
+
+  it('pre-warms the token within 3 min before autoEnableAt once, never touching manual disables', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const reset = Math.floor(Date.now() / 1000) + 600;
+    quotaSpy().mockResolvedValue(usage(50, 50, reset));
+    await pool.refreshQuota('a');
+    pool.update('b', { enabled: false });
+
+    const acquireSpy = vi.spyOn(SingleTokenManager.prototype, 'acquireContext');
+    // 5 min before reset: outside 3 min pre-warm window.
+    await pool.sweepAutoEnable(reset * 1000 - 5 * MIN);
+    expect(acquireSpy).not.toHaveBeenCalled();
+
+    // 2 min before reset: pre-warms 'a' once, leaves 'b' untouched, keeps 'a' disabled.
+    await pool.sweepAutoEnable(reset * 1000 - 2 * MIN);
+    await pool.sweepAutoEnable(reset * 1000 - MIN);
+    expect(acquireSpy).toHaveBeenCalledTimes(1);
+    expect(view(pool, 'a')?.enabled).toBe(false);
+    expect(view(pool, 'b')?.enabled).toBe(false);
+  });
+
+  it('permanently disables on RefreshTokenInvalidError during sweep and ignores manual disable mid-probe', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const reset = Math.floor(Date.now() / 1000) + 60;
+    const spy = quotaSpy().mockResolvedValue(usage(50, 50, reset));
+    await pool.refreshQuota('a');
+    await pool.refreshQuota('b');
+
+    spy.mockRejectedValueOnce(new RefreshTokenInvalidError('invalid_grant'));
+    let resolveB!: (v: ReturnType<typeof usage>) => void;
+    spy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveB = resolve;
+        }),
+    );
+
+    const sweep = pool.sweepAutoEnable(reset * 1000 + 1);
+    // Admin manually disables 'b' while its probe is in flight.
+    pool.update('b', { enabled: false });
+    resolveB(usage(0, 50, reset + 3_600));
+    await sweep;
+
+    expect(view(pool, 'a')).toMatchObject({
+      enabled: false,
+      autoEnableAt: undefined,
+    });
+    expect(view(pool, 'a')?.disabledReason).toMatch(/refresh token/);
+    expect(view(pool, 'b')).toMatchObject({
+      enabled: false,
+      autoEnableAt: undefined,
+      disabledReason: undefined,
+    });
   });
 });
 

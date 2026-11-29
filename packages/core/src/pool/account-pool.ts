@@ -61,10 +61,13 @@
  * Billed credits since the last query (`sinceCheck`) only trigger such a query
  * once they push the estimate over the limit (one in flight per account). A
  * request rejected as quota exhausted disables at once (last known reset, else
- * 6 h) and queries for the real reset time. At `autoEnableAt` a sweep turns the
- * account back on and queries again; still used up = disabled again until the
- * next reset. Accounts disabled by hand have no `autoEnableAt` and are never
- * turned on by the pool; enabling or disabling by hand clears it.
+ * progressive 5 -> 10 -> 15 min back-off) and queries for the real reset time.
+ * Within 3 min before `autoEnableAt` the sweep pre-warms the token; at
+ * `autoEnableAt` it queries upstream quota FIRST while keeping the account
+ * disabled, and only re-enables once upstream confirms available credits (if
+ * still used up or the query fails, it keeps the account disabled and retries
+ * in 5 -> 10 -> 15 min). Accounts disabled by hand have no `autoEnableAt` and
+ * are never turned on by the pool; enabling or disabling by hand clears it.
  */
 
 import type { LoadedCredentials } from '../kiro/credentials-loader.js';
@@ -169,10 +172,10 @@ const KIRO_CLI_ACCOUNT_ID = 'kiro-cli';
 const AFFINITY_TTL_MS = 6 * 3_600_000;
 const AFFINITY_MAX = 10_000;
 const QUOTA = {
-  /** Auto re-enable after this when the upstream gave no reset time. */
-  fallbackMs: 6 * 3_600_000,
-  /** The reset time has passed but the upstream still says used up: look again after this. */
-  recheckMs: 15 * 60_000,
+  /** Progressive back-off when auto-disabled without a future reset time (5 -> 10 -> 15 min). */
+  retryStepsMs: [5 * 60_000, 10 * 60_000, 15 * 60_000] as const,
+  /** Pre-warm the token this long before `autoEnableAt` so post-reset probes/requests use a hot token. */
+  prewarmMs: 3 * 60_000,
   /** Least gap between two estimate-triggered quota queries of one account. */
   estimateGapMs: 30_000,
   sweepMs: 60_000,
@@ -220,6 +223,10 @@ interface Slot {
   modelHolds: Map<string, Hold>;
   /** Last estimate-triggered quota query (ms), to space them out. */
   estimateCheckAt: number;
+  /** Consecutive quota-probe retries without a future reset time (drives 5 -> 10 -> 15 min steps). */
+  quotaRetryStrikes: number;
+  /** The `autoEnableAt` timestamp already pre-warmed, to avoid repeating before reset. */
+  prewarmedFor?: string;
 }
 
 export interface ThrottleView {
@@ -494,12 +501,18 @@ export class AccountPool implements TokenSource {
       }
       case 'quota_exhausted': {
         // The request already proved the account cannot serve: disable now (until the
-        // last known reset, else 6 h), then ask the upstream for the real reset time.
-        // An account disabled by hand meanwhile stays a manual disable.
+        // last known reset, else progressive 5 -> 10 -> 15 min back-off), then ask the
+        // upstream for the real reset time. An account disabled by hand meanwhile stays
+        // a manual disable.
         stats.lastError = 'quota exhausted';
         if (!slot.account.enabled && slot.account.autoEnableAt === undefined) break;
         const known = Date.parse(slot.account.quota?.resetsAt ?? '');
-        this.#autoDisable(slot, known > now ? known : now + QUOTA.fallbackMs, 'request rejected');
+        if (known > now) {
+          slot.quotaRetryStrikes = 0;
+          this.#autoDisable(slot, known, 'request rejected');
+        } else {
+          this.#autoDisable(slot, now + this.#currentQuotaRetryMs(slot), 'request rejected');
+        }
         this.#checkQuota(slot, 'request rejected');
         break;
       }
@@ -541,23 +554,30 @@ export class AccountPool implements TokenSource {
   }
 
   /**
-   * Turn quota-disabled accounts whose `autoEnableAt` has come back on, then query their
-   * quota; one still used up is disabled again until the next reset. Accounts without
-   * `autoEnableAt` (disabled by hand, or for a credential) are never touched.
+   * Within 3 min before `autoEnableAt`, pre-warm the token once; at `autoEnableAt`, query
+   * upstream quota FIRST while keeping the account disabled, and only re-enable once upstream
+   * confirms available credits (if still used up or the query fails, keep disabled and retry
+   * with 5 -> 10 -> 15 min back-off). Accounts without `autoEnableAt` (disabled by hand, or
+   * invalid refresh token) are never touched.
    */
   async sweepAutoEnable(now = Date.now()): Promise<void> {
+    const prewarms: Promise<void>[] = [];
     for (const slot of this.#slots.values()) {
-      const at = Date.parse(slot.account.autoEnableAt ?? '');
-      if (slot.account.enabled || !(at <= now)) continue;
-      getLogger().info({
-        msg: 'pool account re-enabled after quota reset',
-        account: slot.account.id,
-        auto_enable_at: slot.account.autoEnableAt,
-      });
-      this.#enable(slot);
-      this.#store.saveNow();
-      this.#checkQuota(slot, 'auto re-enabled');
+      const autoEnableAt = slot.account.autoEnableAt;
+      const at = Date.parse(autoEnableAt ?? '');
+      if (slot.account.enabled || !Number.isFinite(at)) continue;
+
+      if (at > now) {
+        if (at - now <= QUOTA.prewarmMs && slot.prewarmedFor !== autoEnableAt) {
+          slot.prewarmedFor = autoEnableAt;
+          prewarms.push(this.#prewarmToken(slot));
+        }
+        continue;
+      }
+
+      this.#probeAutoEnable(slot, now);
     }
+    if (prewarms.length > 0) await Promise.all(prewarms);
     await this.settleQuotaChecks();
   }
 
@@ -710,6 +730,8 @@ export class AccountPool implements TokenSource {
       slot.account.enabled = false;
       slot.account.disabledReason = undefined;
       slot.account.autoEnableAt = undefined;
+      slot.quotaRetryStrikes = 0;
+      slot.prewarmedFor = undefined;
     }
     this.#store.saveNow();
     if (slot.account.name !== before) this.#emitRename(slot, before);
@@ -770,12 +792,19 @@ export class AccountPool implements TokenSource {
 
   /** Query the upstream quota (and account email) of one account. */
   async refreshQuota(id: string): Promise<StoredAccount['quota']> {
+    return this.#refreshQuota(id);
+  }
+
+  async #refreshQuota(
+    id: string,
+    opts?: { enableIfAvailable?: boolean; now?: number },
+  ): Promise<StoredAccount['quota']> {
     const slot = this.#slots.get(id);
     if (!slot) throw new Error(`unknown pool account: ${id}`);
     const raw = await slot.manager.getUsageLimits();
     const b = raw.usageBreakdownList?.[0];
     const extra = extraQuotaOf(b);
-    const now = Date.now();
+    const now = opts?.now ?? Date.now();
     const resetAt = (b?.nextDateReset ?? raw.nextDateReset ?? 0) * 1000;
     const quota = {
       limit: b?.usageLimitWithPrecision ?? b?.usageLimit ?? 0,
@@ -795,24 +824,44 @@ export class AccountPool implements TokenSource {
       slot.account.subscription = raw.subscriptionInfo.subscriptionTitle;
     }
     // Upstream is the judge. Used up: disable until the reset (a reset time already past
-    // means the upstream has not rolled over yet, so look again soon). An account the pool
-    // already disabled for quota takes the fresh reset time either way; it is turned back
-    // on by the sweep or by hand, not here. Accounts disabled by hand are left alone.
-    // Upstream showing credits left on an account a rejected request disabled is a
-    // conflict (the snapshot can lag): it then comes back within 6 h at the latest.
+    // means the upstream has not rolled over yet, so probe again with 5 -> 10 -> 15 min
+    // back-off). An account the pool already disabled for quota takes the fresh reset time
+    // either way; it is turned back on by the sweep only after upstream confirms credits
+    // are available (or by hand). Accounts disabled by hand are left alone.
+    // Upstream showing credits left right after a rejected request is a conflict (the
+    // snapshot can lag): keep disabled and re-probe with 5 -> 10 -> 15 min back-off.
     const autoDisabled = !slot.account.enabled && slot.account.autoEnableAt !== undefined;
     if (quotaExhausted(quota, now) && (slot.account.enabled || autoDisabled)) {
-      const until =
-        resetAt > now ? resetAt : now + (resetAt > 0 ? QUOTA.recheckMs : QUOTA.fallbackMs);
+      let until: number;
+      if (resetAt > now) {
+        until = resetAt;
+        slot.quotaRetryStrikes = 0;
+      } else {
+        until = now + this.#nextQuotaRetryMs(slot);
+      }
       this.#autoDisable(slot, until, 'upstream quota query');
     } else if (autoDisabled) {
-      const until = Math.min(Date.parse(slot.account.autoEnableAt ?? ''), now + QUOTA.fallbackMs);
-      slot.account.autoEnableAt = new Date(until).toISOString();
-      getLogger().warn({
-        msg: 'pool account was rejected for quota but the upstream shows credits left',
-        account: id,
-        auto_enable_at: slot.account.autoEnableAt,
-      });
+      if (opts?.enableIfAvailable) {
+        getLogger().info({
+          msg: 'pool account re-enabled after quota reset',
+          account: id,
+          auto_enable_at: slot.account.autoEnableAt,
+        });
+        this.#enable(slot);
+      } else {
+        const retryMs = this.#nextQuotaRetryMs(slot);
+        const currentAt = Date.parse(slot.account.autoEnableAt ?? '');
+        const until = Number.isFinite(currentAt)
+          ? Math.min(currentAt, now + retryMs)
+          : now + retryMs;
+        slot.account.autoEnableAt = new Date(until).toISOString();
+        slot.prewarmedFor = undefined;
+        getLogger().warn({
+          msg: 'pool account was rejected for quota but the upstream shows credits left',
+          account: id,
+          auto_enable_at: slot.account.autoEnableAt,
+        });
+      }
     }
     this.#store.saveNow();
     if (slot.account.name !== before) this.#emitRename(slot, before);
@@ -1002,12 +1051,25 @@ export class AccountPool implements TokenSource {
     }
   }
 
-  /** Quota used up: out of rotation until `until`, when the sweep turns it back on. */
+  #currentQuotaRetryMs(slot: Slot): number {
+    const steps = QUOTA.retryStepsMs;
+    const idx = Math.min(slot.quotaRetryStrikes, steps.length - 1);
+    return steps[idx] ?? 15 * 60_000;
+  }
+
+  #nextQuotaRetryMs(slot: Slot): number {
+    const ms = this.#currentQuotaRetryMs(slot);
+    slot.quotaRetryStrikes++;
+    return ms;
+  }
+
+  /** Quota used up: out of rotation until `until`, when the sweep probes and re-enables if ready. */
   #autoDisable(slot: Slot, until: number, trigger: string): void {
     const wasEnabled = slot.account.enabled;
     slot.account.enabled = false;
     slot.account.disabledReason = QUOTA_DISABLED_REASON;
     slot.account.autoEnableAt = new Date(until).toISOString();
+    slot.prewarmedFor = undefined;
     this.#store.saveNow();
     getLogger().warn({
       msg: wasEnabled ? 'pool account disabled, quota used up' : 'pool account quota re-checked',
@@ -1022,10 +1084,65 @@ export class AccountPool implements TokenSource {
     slot.account.enabled = true;
     slot.account.disabledReason = undefined;
     slot.account.autoEnableAt = undefined;
+    slot.quotaRetryStrikes = 0;
+    slot.prewarmedFor = undefined;
     slot.cooldownUntil = 0;
     slot.cooldownReason = undefined;
     slot.hold = newHold();
     slot.modelHolds.clear();
+  }
+
+  /** Pre-warm the token shortly before `autoEnableAt` while keeping the account disabled. */
+  async #prewarmToken(slot: Slot): Promise<void> {
+    try {
+      await slot.manager.acquireContext();
+      getLogger().info({
+        msg: 'pool account token pre-warmed before quota reset',
+        account: slot.account.id,
+        auto_enable_at: slot.account.autoEnableAt,
+      });
+    } catch (e) {
+      if (e instanceof RefreshTokenInvalidError) {
+        this.#disableInvalidRefresh(slot, e);
+        return;
+      }
+      getLogger().warn({
+        msg: 'pool account token pre-warm failed',
+        account: slot.account.id,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  /** Probe upstream quota after `autoEnableAt`; re-enable only when upstream confirms credits. */
+  #probeAutoEnable(slot: Slot, now: number): void {
+    const id = slot.account.id;
+    if (this.#quotaChecks.has(id)) return;
+    const run = (async () => {
+      try {
+        await this.#refreshQuota(id, { enableIfAvailable: true, now });
+      } catch (e) {
+        // Account may have been toggled by hand while the query was in flight.
+        if (slot.account.enabled || slot.account.autoEnableAt === undefined) return;
+        if (e instanceof RefreshTokenInvalidError) {
+          this.#disableInvalidRefresh(slot, e);
+          return;
+        }
+        const retryMs = this.#nextQuotaRetryMs(slot);
+        slot.account.autoEnableAt = new Date(now + retryMs).toISOString();
+        slot.prewarmedFor = undefined;
+        this.#store.saveNow();
+        getLogger().warn({
+          msg: 'pool account auto-enable quota probe failed, keeping disabled',
+          account: id,
+          next_retry_at: slot.account.autoEnableAt,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      } finally {
+        this.#quotaChecks.delete(id);
+      }
+    })();
+    this.#quotaChecks.set(id, run);
   }
 
   /** Query the upstream quota in the background; one query in flight per account. */
@@ -1034,8 +1151,12 @@ export class AccountPool implements TokenSource {
     if (this.#quotaChecks.has(id)) return;
     const run = (async () => {
       try {
-        await this.refreshQuota(id);
+        await this.#refreshQuota(id);
       } catch (e) {
+        if (e instanceof RefreshTokenInvalidError) {
+          this.#disableInvalidRefresh(slot, e);
+          return;
+        }
         getLogger().warn({
           msg: 'pool account quota check failed',
           account: id,
@@ -1047,6 +1168,16 @@ export class AccountPool implements TokenSource {
       }
     })();
     this.#quotaChecks.set(id, run);
+  }
+
+  #disableInvalidRefresh(slot: Slot, e: RefreshTokenInvalidError): void {
+    slot.account.enabled = false;
+    slot.account.disabledReason = 'refresh token rejected — log this account in again';
+    slot.account.autoEnableAt = undefined;
+    slot.quotaRetryStrikes = 0;
+    slot.prewarmedFor = undefined;
+    getLogger().warn({ msg: 'pool account disabled', account: slot.account.id, error: e.message });
+    this.#store.saveNow();
   }
 
   #cool(slot: Slot, until: number, reason: string): void {
@@ -1066,11 +1197,7 @@ export class AccountPool implements TokenSource {
     slot.account.stats.lastError = message.slice(0, 300);
     slot.account.stats.lastErrorAt = new Date().toISOString();
     if (e instanceof RefreshTokenInvalidError) {
-      slot.account.enabled = false;
-      slot.account.disabledReason = 'refresh token rejected — log this account in again';
-      slot.account.autoEnableAt = undefined;
-      getLogger().warn({ msg: 'pool account disabled', account: slot.account.id, error: message });
-      this.#store.saveNow();
+      this.#disableInvalidRefresh(slot, e);
       return;
     }
     this.#cool(slot, Date.now() + COOLDOWN.refreshFailedMs, 'token refresh failed');
@@ -1115,6 +1242,7 @@ export class AccountPool implements TokenSource {
       hold: newHold(),
       modelHolds: new Map(),
       estimateCheckAt: 0,
+      quotaRetryStrikes: 0,
     };
   }
 
@@ -1159,6 +1287,7 @@ export class AccountPool implements TokenSource {
       hold: newHold(),
       modelHolds: new Map(),
       estimateCheckAt: 0,
+      quotaRetryStrikes: 0,
     };
     this.#slots.set(KIRO_CLI_ACCOUNT_ID, slot);
   }
