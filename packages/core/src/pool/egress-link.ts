@@ -112,7 +112,8 @@ function parseVless(u: URL): EgressLink {
 /** Full xray config: one local SOCKS inbound that sends everything out through `outbound`. */
 export function xrayConfig(outbound: Record<string, unknown>, port: number): string {
   return JSON.stringify({
-    log: { loglevel: 'warning' },
+    // No access log: one line per connection would bury the errors shown on the admin page.
+    log: { loglevel: 'warning', access: 'none' },
     inbounds: [
       {
         listen: '127.0.0.1',
