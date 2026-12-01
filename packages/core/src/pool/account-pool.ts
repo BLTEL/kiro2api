@@ -71,6 +71,14 @@
  */
 
 import type { LoadedCredentials } from '../kiro/credentials-loader.js';
+import {
+  DIRECT_EGRESS,
+  egressDownUntil,
+  egressNames,
+  egressOf,
+  egressUsable,
+  isKnownEgress,
+} from '../kiro/egress.js';
 import type { KiroCredentials } from '../kiro/model/credentials.js';
 import type { UsageBreakdown, UsageLimitsResponse } from '../kiro/model/usage-limits.js';
 import { ProviderError } from '../kiro/provider-error.js';
@@ -261,6 +269,10 @@ export interface AccountView {
   hasRefreshToken: boolean;
   /** Upstream ids of the models the account's plan offers; absent until first queried. */
   models?: readonly string[];
+  /** Network exit of the account (`direct` when never assigned). */
+  egress: string;
+  /** Set while the account's egress is out of rotation after a connection failure. */
+  egressDownUntil?: string;
   stats: StoredAccount['stats'];
 }
 
@@ -269,6 +281,18 @@ export interface NewAccount {
   source: Exclude<AccountSource, 'kiro-cli'>;
   startUrl?: string;
   credentials: KiroCredentials;
+  /** Egress chosen before the account existed (device login); absent = the least used one. */
+  egress?: string;
+}
+
+/** One row of the egress overview on the admin page. */
+export interface EgressView {
+  name: string;
+  /** Enabled accounts on this egress (what the even split balances). */
+  enabled: number;
+  /** All accounts on this egress, disabled ones included. */
+  total: number;
+  downUntil?: string;
 }
 
 export interface ExportedAccount {
@@ -278,6 +302,11 @@ export interface ExportedAccount {
   source: AccountSource;
   startUrl?: string;
   credentials: Omit<KiroCredentials, 'accessToken' | 'expiresAt'>;
+}
+
+function downIso(egress: string, now: number): string | undefined {
+  const until = egressDownUntil(egress, now);
+  return until > 0 ? new Date(until).toISOString() : undefined;
 }
 
 /** Name given to an account added without one, until its email is known. */
@@ -303,7 +332,8 @@ function inRotation(slot: Slot, model: string | undefined, skip: ReadonlySet<str
     slot.account.enabled &&
     slot.cooldownUntil <= now &&
     !skip.has(slot.account.id) &&
-    offers(slot, model)
+    offers(slot, model) &&
+    egressUsable(slot.account.egress, now)
   );
 }
 
@@ -520,6 +550,9 @@ export class AccountPool implements TokenSource {
         this.#cool(slot, now + COOLDOWN.unauthorizedMs, 'upstream rejected the credential');
         stats.lastError = slot.cooldownReason;
         break;
+      case 'egress_failed':
+        stats.lastError = `egress ${outcome.egress} could not connect`;
+        break;
     }
     this.#store.scheduleSave();
   }
@@ -566,6 +599,8 @@ export class AccountPool implements TokenSource {
       const autoEnableAt = slot.account.autoEnableAt;
       const at = Date.parse(autoEnableAt ?? '');
       if (slot.account.enabled || !Number.isFinite(at)) continue;
+      // About to talk upstream again: an account that never had an egress gets one first.
+      if (at - now <= QUOTA.prewarmMs) this.#ensureEgress(slot);
 
       if (at > now) {
         if (at - now <= QUOTA.prewarmMs && slot.prewarmedFor !== autoEnableAt) {
@@ -656,8 +691,91 @@ export class AccountPool implements TokenSource {
         tokenExpiresAt: creds.expiresAt,
         hasRefreshToken: Boolean(creds.refreshToken),
         models: s.account.models,
+        egress: egressOf(s.account.egress),
+        egressDownUntil: downIso(egressOf(s.account.egress), now),
         stats: s.account.stats,
       };
+    });
+  }
+
+  // ==========================================================================
+  // Egress (per-account network exit, see kiro/egress.ts)
+  // ==========================================================================
+
+  /** Every configured egress with how many accounts use it. */
+  egressOverview(): EgressView[] {
+    const now = Date.now();
+    return egressNames().map((name) => {
+      let enabled = 0;
+      let total = 0;
+      for (const s of this.#slots.values()) {
+        if (egressOf(s.account.egress) !== name) continue;
+        total++;
+        if (s.account.enabled) enabled++;
+      }
+      return { name, enabled, total, downUntil: downIso(name, now) };
+    });
+  }
+
+  /** The egress with the fewest enabled accounts (configuration order breaks ties). */
+  leastUsedEgress(): string {
+    let best = DIRECT_EGRESS;
+    let bestCount = Number.POSITIVE_INFINITY;
+    for (const row of this.egressOverview()) {
+      if (row.enabled < bestCount) {
+        best = row.name;
+        bestCount = row.enabled;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Split the enabled accounts evenly over every egress, moving as few as possible: each
+   * egress keeps up to its share (earliest-added first), the rest go to the egresses below
+   * theirs. With 19 accounts and three egresses that is 7 / 6 / 6, `direct` first.
+   * Disabled accounts are left where they are.
+   */
+  balanceEgress(): { moved: number; counts: Record<string, number> } {
+    const names = egressNames();
+    const enabled = [...this.#slots.values()]
+      .filter((s) => s.account.enabled)
+      .sort((a, b) => a.account.createdAt.localeCompare(b.account.createdAt));
+    const base = Math.floor(enabled.length / names.length);
+    const extra = enabled.length % names.length;
+    const target = new Map(names.map((n, i) => [n, base + (i < extra ? 1 : 0)]));
+    const kept = new Map(names.map((n) => [n, 0]));
+    const overflow: Slot[] = [];
+    for (const s of enabled) {
+      const n = s.account.egress;
+      if (n !== undefined && isKnownEgress(n) && (kept.get(n) ?? 0) < (target.get(n) ?? 0)) {
+        kept.set(n, (kept.get(n) ?? 0) + 1);
+      } else {
+        overflow.push(s);
+      }
+    }
+    let moved = 0;
+    for (const s of overflow) {
+      const to = names.find((n) => (kept.get(n) ?? 0) < (target.get(n) ?? 0)) ?? DIRECT_EGRESS;
+      kept.set(to, (kept.get(to) ?? 0) + 1);
+      if (egressOf(s.account.egress) !== to) moved++;
+      s.account.egress = to;
+    }
+    this.#store.saveNow();
+    const counts = Object.fromEntries(kept);
+    getLogger().info({ msg: 'pool egress balanced', moved, counts });
+    return { moved, counts };
+  }
+
+  /** Give an account that never had an egress the least used one, before it talks upstream. */
+  #ensureEgress(slot: Slot): void {
+    if (slot.account.egress !== undefined || egressNames().length <= 1) return;
+    slot.account.egress = this.leastUsedEgress();
+    this.#store.saveNow();
+    getLogger().info({
+      msg: 'pool account egress assigned',
+      account: slot.account.id,
+      egress: slot.account.egress,
     });
   }
 
@@ -703,6 +821,12 @@ export class AccountPool implements TokenSource {
       source: input.source,
       startUrl: input.startUrl,
       credentials: { ...input.credentials },
+      egress:
+        input.egress !== undefined && isKnownEgress(input.egress)
+          ? input.egress
+          : egressNames().length > 1
+            ? this.leastUsedEgress()
+            : undefined,
       stats: emptyStats(),
     };
     this.#store.add(account);
@@ -718,14 +842,20 @@ export class AccountPool implements TokenSource {
     }
   }
 
-  update(id: string, patch: { name?: string; enabled?: boolean }): boolean {
+  update(id: string, patch: { name?: string; enabled?: boolean; egress?: string }): boolean {
     const slot = this.#slots.get(id);
     if (!slot) return false;
+    if (patch.egress !== undefined && !isKnownEgress(patch.egress)) {
+      throw new Error(`unknown egress: ${patch.egress}`);
+    }
     const before = slot.account.name;
     const name = patch.name?.trim();
     if (name) slot.account.name = name;
-    if (patch.enabled === true) this.#enable(slot);
-    else if (patch.enabled === false) {
+    if (patch.egress !== undefined) slot.account.egress = patch.egress;
+    if (patch.enabled === true) {
+      this.#ensureEgress(slot);
+      this.#enable(slot);
+    } else if (patch.enabled === false) {
       // Disabled by hand: stays off until enabled by hand, whatever disabled it before.
       slot.account.enabled = false;
       slot.account.disabledReason = undefined;
@@ -1235,7 +1365,12 @@ export class AccountPool implements TokenSource {
   #makeSlot(account: StoredAccount, persistence: CredentialPersistence): Slot {
     return {
       account,
-      manager: new SingleTokenManager(this.#config, account.credentials, persistence),
+      manager: new SingleTokenManager(
+        this.#config,
+        account.credentials,
+        persistence,
+        () => account.egress,
+      ),
       cooldownUntil: 0,
       lastPickedAt: 0,
       inflight: 0,
@@ -1274,12 +1409,14 @@ export class AccountPool implements TokenSource {
       };
       this.#store.add(account);
     }
+    const cliAccount = account;
     const slot: Slot = {
-      account,
+      account: cliAccount,
       manager: new SingleTokenManager(
         this.#config,
         loaded.credentials,
         sqlitePersistence(loaded.source),
+        () => cliAccount.egress,
       ),
       cooldownUntil: 0,
       lastPickedAt: 0,

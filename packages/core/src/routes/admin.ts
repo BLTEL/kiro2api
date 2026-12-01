@@ -5,8 +5,10 @@
  * holds no data until the browser supplies the key.
  */
 
+import axios from 'axios';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { MODELS } from '../claude/models-catalog.js';
+import { egressDisplayUrl, egressHttp, egressNames, markEgressUp } from '../kiro/egress.js';
 import type { AccountPool } from '../pool/account-pool.js';
 import type { DeviceLoginManager } from '../pool/device-login.js';
 import { parseImport } from '../pool/import-credentials.js';
@@ -58,6 +60,42 @@ function logFilter(q: LogQuery['Querystring']): RequestLogFilter {
 }
 
 type IdParams = { Params: { id: string } };
+
+/** Public "what is my IP" endpoint the egress test asks through each exit. */
+const EGRESS_PROBE_URL = 'https://api.ipify.org?format=json';
+const EGRESS_PROBE_TIMEOUT_MS = 10_000;
+
+interface EgressProbe {
+  name: string;
+  ok: boolean;
+  ip?: string;
+  ms?: number;
+  error?: string;
+}
+
+async function probeEgress(name: string): Promise<EgressProbe> {
+  const start = Date.now();
+  try {
+    const r = await axios.get<{ ip?: string }>(EGRESS_PROBE_URL, {
+      timeout: EGRESS_PROBE_TIMEOUT_MS,
+      validateStatus: () => true,
+      ...egressHttp(name),
+    });
+    const ms = Date.now() - start;
+    if (r.status !== 200 || typeof r.data?.ip !== 'string') {
+      return { name, ok: false, ms, error: `HTTP ${r.status}` };
+    }
+    markEgressUp(name);
+    return { name, ok: true, ip: r.data.ip, ms };
+  } catch (e) {
+    return {
+      name,
+      ok: false,
+      ms: Date.now() - start,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
 
 function fail(reply: FastifyReply, status: number, error: unknown): FastifyReply {
   return reply
@@ -184,20 +222,28 @@ export async function registerAdminRoutes(
         },
       );
 
-      api.patch<IdParams & { Body: { name?: unknown; enabled?: unknown } }>(
+      api.patch<IdParams & { Body: { name?: unknown; enabled?: unknown; egress?: unknown } }>(
         '/accounts/:id',
         async (request, reply) => {
-          const { name, enabled } = request.body ?? {};
+          const { name, enabled, egress } = request.body ?? {};
           if (enabled !== undefined && typeof enabled !== 'boolean') {
             return fail(reply, 400, 'enabled must be a boolean');
           }
           let patchName: string | undefined;
+          let patchEgress: string | undefined;
+          let found: boolean;
           try {
             patchName = optString(name, 'name');
+            patchEgress = optString(egress, 'egress');
+            found = pool.update(request.params.id, {
+              name: patchName,
+              enabled,
+              egress: patchEgress,
+            });
           } catch (e) {
             return fail(reply, 400, e);
           }
-          if (!pool.update(request.params.id, { name: patchName, enabled })) {
+          if (!found) {
             return fail(reply, 404, 'account not found');
           }
           // A disabled account is skipped by the startup and periodic model queries.
@@ -236,6 +282,16 @@ export async function registerAdminRoutes(
         );
         return { results };
       });
+
+      api.get('/egress', async () => ({
+        egress: pool.egressOverview().map((e) => ({ ...e, url: egressDisplayUrl(e.name) })),
+      }));
+
+      api.post('/egress/balance', async () => pool.balanceEgress());
+
+      api.post('/egress/test', async () => ({
+        results: await Promise.all(egressNames().map((n) => probeEgress(n))),
+      }));
 
       api.post<{ Body: { startUrl?: unknown; region?: unknown; name?: unknown } }>(
         '/login/start',

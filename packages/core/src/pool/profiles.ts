@@ -15,6 +15,7 @@ import {
   renderShellUserAgent,
   renderShellXAmzUserAgent,
 } from '../kiro/client-profile.js';
+import type { EgressHttp } from '../kiro/egress.js';
 import { applyRetryHeaders } from '../kiro/retry-executor.js';
 import { getLogger } from '../shared/logger.js';
 
@@ -40,13 +41,14 @@ export function isBuilderIdStartUrl(startUrl: string | undefined): boolean {
 export async function resolveProfile(
   accessToken: string,
   startUrl: string | undefined,
+  http: EgressHttp = {},
 ): Promise<ResolvedProfile | undefined> {
   if (isBuilderIdStartUrl(startUrl)) {
     return { profileArn: BUILDER_ID_PROFILE_ARN, apiRegion: 'us-east-1' };
   }
   for (const { region, host } of PROFILE_REGIONS) {
     try {
-      const arn = await listFirstProfile(accessToken, host);
+      const arn = await listFirstProfile(accessToken, host, http);
       if (arn) return { profileArn: arn, apiRegion: arnRegion(arn) ?? region };
     } catch (e) {
       getLogger().warn({
@@ -59,7 +61,11 @@ export async function resolveProfile(
   return undefined;
 }
 
-async function listFirstProfile(accessToken: string, host: string): Promise<string | undefined> {
+async function listFirstProfile(
+  accessToken: string,
+  host: string,
+  http: EgressHttp,
+): Promise<string | undefined> {
   const profile = getKiroClientProfile();
   const headers: Record<string, string> = {
     ...profile.shell.staticHeaders,
@@ -77,6 +83,7 @@ async function listFirstProfile(accessToken: string, host: string): Promise<stri
       headers,
       timeout: 30_000,
       validateStatus: () => true,
+      ...http,
     },
   );
   if (response.status < 200 || response.status >= 300) {

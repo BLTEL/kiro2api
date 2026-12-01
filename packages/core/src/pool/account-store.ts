@@ -65,6 +65,11 @@ export interface StoredAccount {
    * it back on at this time (the upstream reset). Accounts disabled by hand never have it.
    */
   autoEnableAt?: string;
+  /**
+   * Network exit for everything this account sends upstream (`kiro/egress.ts`): `direct` or a
+   * name from `KIRO2CLAUDE_EGRESS`. Absent = never assigned, which behaves as `direct`.
+   */
+  egress?: string;
   stats: AccountStats;
 }
 

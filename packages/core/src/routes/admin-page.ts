@@ -164,6 +164,9 @@ th.act, td.act { width: 1%; white-space: nowrap; text-align: right; }
 .files span { font: 12px ui-monospace, Consolas, monospace; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
 .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--panel);
   padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 60; }
+.egress-sel { padding: 3px 6px; font-size: 12px; }
+table.egress { min-width: 640px; }
+table.egress td.n, table.egress th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .hidden { display: none !important; }
 a { color: var(--accent); }
 </style>
@@ -334,6 +337,24 @@ a { color: var(--accent); }
       <div id="addMsg" class="msg"></div>
     </section>
 
+    <section class="panel hidden" id="egressPanel">
+      <div class="panel-head">
+        <h2>出口分流</h2>
+        <div class="spacer"></div>
+        <button id="egressTest">测试出口</button>
+        <button id="egressBalance" class="primary">均分启用的账号</button>
+      </div>
+      <div class="table-wrap">
+        <table class="egress">
+          <thead><tr>
+            <th>出口</th><th>代理地址</th><th class="n">启用账号</th><th class="n">全部账号</th><th>状态</th><th>出口 IP</th><th class="n">延迟</th>
+          </tr></thead>
+          <tbody id="egressRows"></tbody>
+        </table>
+      </div>
+      <p class="hint">每个账号的全部上游请求（对话、刷新 token、查额度、登录）都从它自己的出口发出。「均分」只动启用中的账号，尽量少挪动；新加的号和到期自动启用的号会分到账号最少的出口。出口连不上时，它上面的号暂停 30 秒、请求换到别的号，不会改走直连。单个账号的出口在下面账号列表里改。</p>
+    </section>
+
     <section class="panel">
       <div class="panel-head">
         <h2>账号列表</h2>
@@ -344,7 +365,7 @@ a { color: var(--accent); }
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>名称</th><th>状态</th><th>额度</th><th>请求 / 失败</th><th>已用 credits</th><th>最近使用</th><th>来源</th><th class="act">操作</th>
+            <th>名称</th><th>状态</th><th>额度</th><th>请求 / 失败</th><th>已用 credits</th><th>最近使用</th><th>来源</th><th>出口</th><th class="act">操作</th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
@@ -430,13 +451,39 @@ a { color: var(--accent); }
   }
 
   var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite' };
+  var egressList = [];
+  var egressProbe = {};
+  function egressLabel(n) { return n === 'direct' ? '直连' : n; }
+  function egressCell(a) {
+    if (egressList.length <= 1) return '<span class="sub">直连</span>';
+    var sel = '<select class="egress-sel" data-act="egress" data-id="' + esc(a.id) + '" aria-label="' + esc(a.name) + ' 的出口">'
+      + egressList.map(function (e) {
+        return '<option value="' + esc(e.name) + '"' + (e.name === a.egress ? ' selected' : '') + '>' + esc(egressLabel(e.name)) + '</option>';
+      }).join('') + '</select>';
+    return sel + (a.egressDownUntil ? '<div class="sub" style="color:var(--bad)">出口不通，' + fmtUntil(a.egressDownUntil) + '后重试</div>' : '');
+  }
+  function renderEgress() {
+    $('egressPanel').classList.toggle('hidden', egressList.length <= 1);
+    $('egressRows').innerHTML = egressList.map(function (e) {
+      var p = egressProbe[e.name];
+      var st = e.downUntil ? '<span class="chip disabled">暂停</span><div class="sub">连接失败，' + fmtUntil(e.downUntil) + '后重试</div>'
+        : p && !p.ok ? '<span class="chip disabled">不通</span><div class="sub" title="' + esc(p.error) + '">' + esc((p.error || '').slice(0, 60)) + '</div>'
+        : p && p.ok ? '<span class="chip ok">正常</span>' : '<span class="sub">未测试</span>';
+      return '<tr><td><b>' + esc(egressLabel(e.name)) + '</b></td>'
+        + '<td class="mono">' + esc(e.url || '本机网络') + '</td>'
+        + '<td class="n">' + e.enabled + '</td><td class="n">' + e.total + '</td>'
+        + '<td>' + st + '</td>'
+        + '<td class="mono">' + esc(p && p.ip ? p.ip : '-') + '</td>'
+        + '<td class="n">' + (p && p.ms != null ? fmtMs(p.ms) : '-') + '</td></tr>';
+    }).join('');
+  }
   var accountsById = {};
 
   function render(accounts) {
     accountsById = {};
     accounts.forEach(function (a) { accountsById[a.id] = a; });
     var tb = $('rows');
-    if (!accounts.length) { tb.innerHTML = '<tr><td colspan="8" class="empty">还没有账号，在上面添加一个。</td></tr>'; return; }
+    if (!accounts.length) { tb.innerHTML = '<tr><td colspan="9" class="empty">还没有账号，在上面添加一个。</td></tr>'; return; }
     tb.innerHTML = accounts.map(function (a) {
       var st = a.status === 'ok' ? '<span class="chip ok">可用</span>'
         : a.status === 'cooling' ? '<span class="chip cooling">冷却中</span><div class="sub">' + esc(a.cooldownReason) + '，' + fmtUntil(a.cooldownUntil) + '后恢复</div>'
@@ -470,7 +517,7 @@ a { color: var(--accent); }
         + '</div>';
       return '<tr><td>' + name + '</td><td>' + st + '</td><td>' + q + '</td><td>' + a.stats.requests + ' / ' + a.stats.failures
         + '</td><td>' + fmtNum(a.stats.credits) + '</td><td>' + fmtTime(a.stats.lastUsedAt) + '</td><td>' + esc(SOURCE[a.source] || a.source)
-        + (a.region ? '<div class="sub">' + esc(a.region) + '</div>' : '') + '</td><td class="act">' + acts + '</td></tr>';
+        + (a.region ? '<div class="sub">' + esc(a.region) + '</div>' : '') + '</td><td>' + egressCell(a) + '</td><td class="act">' + acts + '</td></tr>';
     }).join('');
   }
 
@@ -514,8 +561,10 @@ a { color: var(--accent); }
   });
 
   function load() {
-    return Promise.all([api('GET', '/status'), api('GET', '/accounts')]).then(function (r) {
+    return Promise.all([api('GET', '/status'), api('GET', '/accounts'), api('GET', '/egress')]).then(function (r) {
       var s = r[0];
+      egressList = r[2].egress || [];
+      renderEgress();
       $('stats').innerHTML = '<span class="stat">共 <b>' + s.accounts + '</b></span>'
         + '<span class="stat">可用 <b>' + s.ok + '</b></span>'
         + '<span class="stat">冷却 <b>' + s.cooling + '</b></span>'
@@ -541,6 +590,43 @@ a { color: var(--accent); }
       if (e.message !== 'unauthorized') toast('操作失败：' + e.message);
     });
   });
+
+  $('rows').addEventListener('change', function (ev) {
+    var sel = ev.target.closest('select[data-act="egress"]'); if (!sel) return;
+    var a = accountsById[sel.getAttribute('data-id')]; if (!a) return;
+    var to = sel.value;
+    sel.disabled = true;
+    api('PATCH', '/accounts/' + a.id, { egress: to }).then(function () {
+      toast('「' + a.name + '」改走' + egressLabel(to));
+      return load();
+    }).catch(function (e) {
+      sel.value = a.egress; sel.disabled = false;
+      if (e.message !== 'unauthorized') toast('操作失败：' + e.message);
+    });
+  });
+  $('egressTest').onclick = function () {
+    var b = this; b.disabled = true; b.textContent = '测试中…';
+    api('POST', '/egress/test').then(function (r) {
+      egressProbe = {};
+      r.results.forEach(function (x) { egressProbe[x.name] = x; });
+      var ips = r.results.filter(function (x) { return x.ok; }).map(function (x) { return x.ip; });
+      var dup = ips.length !== ips.filter(function (ip, i) { return ips.indexOf(ip) === i; }).length;
+      toast(dup ? '注意：有出口的 IP 相同' : '测试完成');
+      return load();
+    }).catch(function (e) { if (e.message !== 'unauthorized') toast('测试失败：' + e.message); })
+      .then(function () { b.disabled = false; b.textContent = '测试出口'; });
+  };
+  $('egressBalance').onclick = function () {
+    var n = egressList.length;
+    var total = egressList.reduce(function (sum, e) { return sum + e.enabled; }, 0);
+    if (!confirm('把 ' + total + ' 个启用中的账号平均分到 ' + n + ' 个出口？已经在合适出口上的号不会动。')) return;
+    var b = this; b.disabled = true;
+    api('POST', '/egress/balance').then(function (r) {
+      toast('已均分，挪动了 ' + r.moved + ' 个账号');
+      return load();
+    }).catch(function (e) { if (e.message !== 'unauthorized') toast('操作失败：' + e.message); })
+      .then(function () { b.disabled = false; });
+  };
 
   // ---------- 「⋯」菜单 ----------
   var menuFor = null;
@@ -1124,7 +1210,8 @@ a { color: var(--accent); }
   setInterval(function () {
     if (!key || $('app').classList.contains('hidden')) return;
     if (view === 'logs') { if ($('lAuto').checked && lOpenId === null) loadLogs(); }
-    else if (!menuFor && $('exportMask').classList.contains('hidden')) load();
+    else if (!menuFor && $('exportMask').classList.contains('hidden')
+      && !(document.activeElement && document.activeElement.tagName === 'SELECT')) load();
   }, 15000);
   if (key) showApp(); else showAuth('');
 })();

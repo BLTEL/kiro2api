@@ -76,12 +76,13 @@
  * `instanceof ProviderError` and falls through to a generic 502.
  */
 
-import type { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
+import axios, { type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios';
 import { v4 as uuidv4 } from 'uuid';
 
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteThrottleRetry } from '../shared/request-log.js';
+import { DIRECT_EGRESS, egressHttp, egressOf, markEgressDown } from './egress.js';
 import type { KiroCredentials } from './model/credentials.js';
 import { stripReasoningContent } from './model/requests/kiro.js';
 import { notePromptServed } from './prompt-cache.js';
@@ -284,6 +285,28 @@ export class RetryExecutor {
         return response;
       } catch (e) {
         const accountId = used.ctx?.accountId;
+        const egress = egressOf(used.ctx?.egress);
+        // A proxied egress that cannot connect: take its accounts out of rotation for a
+        // while and serve the request from another account (never fall back to direct).
+        if (
+          accountId !== undefined &&
+          egress !== DIRECT_EGRESS &&
+          isEgressConnectFailure(e) &&
+          !getRequestContext()?.closed
+        ) {
+          markEgressDown(egress);
+          this.tokenManager.reportOutcome(accountId, { kind: 'egress_failed', egress });
+          stayOn = undefined;
+          exclude.add(accountId);
+          if (exclude.size >= capacity) throw e;
+          getLogger().warn({
+            msg: 'egress failed, moving the request to another account',
+            type: req.label,
+            account: accountId,
+            egress,
+          });
+          continue;
+        }
         const outcome = accountOutcomeOf(e, model);
         if (!outcome || accountId === undefined) throw e;
         this.tokenManager.reportOutcome(accountId, outcome);
@@ -355,12 +378,14 @@ export class RetryExecutor {
           headers,
           validateStatus: () => true,
           transformRequest: [(data: unknown) => data],
+          ...egressHttp(ctx.egress),
           ...req.axiosConfig,
         });
       } catch (e: unknown) {
         log.warn({
           msg: 'API request send failed',
           type: req.label,
+          egress: ctx.egress,
           duration_ms: Date.now() - attemptStart,
           error: String(e),
         });
@@ -546,6 +571,14 @@ export function accountOutcomeOf(e: unknown, model?: string): AccountOutcome | u
     default:
       return undefined;
   }
+}
+
+/**
+ * The request never got an HTTP response because the connection (through the egress)
+ * failed — not a client cancel. Only these count against an egress.
+ */
+function isEgressConnectFailure(e: unknown): boolean {
+  return e instanceof ProviderError && e.kind.kind === 'network' && !axios.isCancel(e.kind.cause);
 }
 
 /**

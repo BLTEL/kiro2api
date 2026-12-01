@@ -19,6 +19,8 @@ export interface CallContext {
   token: string;
   /** Pool account that issued the token; undefined for the single-credential source. */
   accountId?: string;
+  /** Egress the account's upstream traffic must leave from; undefined = direct. */
+  egress?: string;
 }
 
 export interface AcquireOptions {
@@ -56,7 +58,9 @@ export type AccountOutcome =
   | { kind: 'rate_limited'; retryAfterSeconds?: number; reason?: string }
   | { kind: 'capacity'; model?: string; retryAfterSeconds?: number }
   | { kind: 'quota_exhausted' }
-  | { kind: 'unauthorized' };
+  | { kind: 'unauthorized' }
+  /** The account's proxied egress could not connect; the egress is out of rotation for a while. */
+  | { kind: 'egress_failed'; egress: string };
 
 export interface TokenSource {
   config(): Config;

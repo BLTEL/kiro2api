@@ -21,6 +21,7 @@ import { runStartupAutoCapture } from './kiro/auto-capture.js';
 import { runBootstrapLogin } from './kiro/bootstrap-login.js';
 import { verifyInstalledKiroCliVersion } from './kiro/cli-version.js';
 import { loadCredentialsFromEnv } from './kiro/credentials-loader.js';
+import { egressDisplayUrl, egressNames, initEgress, parseEgressSpecs } from './kiro/egress.js';
 import { setReasoningTokenStore } from './kiro/prompt-tokens.js';
 import { KiroProvider } from './kiro/provider.js';
 import { SingleTokenManager } from './kiro/token-manager.js';
@@ -132,6 +133,21 @@ async function main(): Promise<void> {
   }
 
   const apiKey = config.apiKey;
+
+  // 2.5. 号池出口(KIRO2CLAUDE_EGRESS):每个账号走自己的出口,配置错了直接拒绝启动。
+  try {
+    initEgress(parseEgressSpecs(config.egress), config.upstreamMaxSockets);
+  } catch (e) {
+    logger.error(`出口配置无效: ${(e as Error).message}`);
+    process.exit(1);
+  }
+  if (egressNames().length > 1) {
+    const list = egressNames()
+      .slice(1)
+      .map((n) => `${n}=${egressDisplayUrl(n)}`)
+      .join(', ');
+    logger.info(`号池出口：direct, ${list}`);
+  }
 
   // 3. 构建 token 来源（单凭据 SingleTokenManager 或号池 AccountPool）和 KiroProvider
   let tokenManager: TokenSource;

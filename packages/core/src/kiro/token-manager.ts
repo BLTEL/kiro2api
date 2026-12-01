@@ -20,6 +20,7 @@ import {
   renderShellXAmzUserAgent,
   requireKasTarget,
 } from './client-profile.js';
+import { type EgressHttp, egressHttp } from './egress.js';
 import type { KiroCredentials } from './model/credentials.js';
 import {
   credentialEffectiveApiRegion,
@@ -147,6 +148,7 @@ function runtimeServiceHost(region: string): string {
 export async function refreshToken(
   credentials: KiroCredentials,
   config: Config,
+  http: EgressHttp = {},
 ): Promise<KiroCredentials> {
   validateRefreshToken(credentials);
 
@@ -184,6 +186,7 @@ export async function refreshToken(
   const response = await client.post(refreshUrl, body, {
     headers: refreshHeaders,
     validateStatus: () => true,
+    ...http,
   });
 
   const status = response.status;
@@ -265,6 +268,7 @@ export async function getUsageLimits(
   credentials: KiroCredentials,
   config: Config,
   token: string,
+  http: EgressHttp = {},
 ): Promise<UsageLimitsResponse> {
   getLogger().debug('Fetching usage limits...');
 
@@ -304,6 +308,7 @@ export async function getUsageLimits(
   const response = await client.post(url, body, {
     headers,
     validateStatus: () => true,
+    ...http,
   });
 
   const status = response.status;
@@ -344,6 +349,7 @@ export async function listAvailableModels(
   credentials: KiroCredentials,
   config: Config,
   token: string,
+  http: EgressHttp = {},
 ): Promise<string[]> {
   const region = credentialEffectiveApiRegion(credentials, config);
   const host = `management.${region}.kiro.dev`;
@@ -368,6 +374,7 @@ export async function listAvailableModels(
   const response = await axios.create({ timeout: 30_000 }).post(`https://${host}/`, body, {
     headers,
     validateStatus: () => true,
+    ...http,
   });
   const status = response.status;
   if (status < 200 || status >= 300) {
@@ -462,16 +469,25 @@ export class SingleTokenManager implements TokenSource {
   private _credentials: KiroCredentials;
   private _source: CredentialPersistence;
   private _refreshLock: AsyncMutex;
+  /** Egress of the pool account this credential belongs to (read live: the admin can move it). */
+  private _egress: () => string | undefined;
 
   constructor(
     config: Config,
     credentials: KiroCredentials,
     source: SqliteCredentialSource | CredentialPersistence,
+    egress: () => string | undefined = () => undefined,
   ) {
     this._config = config;
     this._credentials = { ...credentials };
     this._source = isCredentialPersistence(source) ? source : sqlitePersistence(source);
     this._refreshLock = new AsyncMutex();
+    this._egress = egress;
+  }
+
+  /** Axios options that route this credential's upstream calls through its egress. */
+  private http(): EgressHttp {
+    return egressHttp(this._egress());
   }
 
   /** 拿到 Config 引用 */
@@ -525,7 +541,7 @@ export class SingleTokenManager implements TokenSource {
     const token = this._credentials.accessToken;
     if (!token) throw new Error('No access_token available after refresh');
 
-    return { credentials: { ...this._credentials }, token };
+    return { credentials: { ...this._credentials }, token, egress: this._egress() };
   }
 
   /**
@@ -562,13 +578,13 @@ export class SingleTokenManager implements TokenSource {
    */
   async getUsageLimits(): Promise<UsageLimitsResponse> {
     const ctx = await this.acquireContext();
-    return await getUsageLimits(ctx.credentials, this._config, ctx.token);
+    return await getUsageLimits(ctx.credentials, this._config, ctx.token, this.http());
   }
 
   /** 当前凭据能用的模型(上游 id)。先确保 token 新鲜。 */
   async listAvailableModels(): Promise<string[]> {
     const ctx = await this.acquireContext();
-    return await listAvailableModels(ctx.credentials, this._config, ctx.token);
+    return await listAvailableModels(ctx.credentials, this._config, ctx.token, this.http());
   }
 
   // ========================================================================
@@ -587,7 +603,7 @@ export class SingleTokenManager implements TokenSource {
     let newCreds: KiroCredentials;
     let newSource: CredentialPersistence = this._source;
     try {
-      newCreds = await refreshToken(this._credentials, this._config);
+      newCreds = await refreshToken(this._credentials, this._config, this.http());
     } catch (e: unknown) {
       if (this.shouldRetryFromSqlite(e)) {
         getLogger().warn({ msg: 'token refresh failed, reloading from SQLite', error: String(e) });
@@ -660,7 +676,10 @@ export class SingleTokenManager implements TokenSource {
     }
 
     // 至多一次重试，不递归；OIDC 再失败时保留原内存与 SQLite，等待后续真正的新登录。
-    return { ...result, credentials: await refreshToken(result.credentials, this._config) };
+    return {
+      ...result,
+      credentials: await refreshToken(result.credentials, this._config, this.http()),
+    };
   }
 
   /**

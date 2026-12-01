@@ -18,6 +18,7 @@
 import crypto from 'node:crypto';
 import axios from 'axios';
 import { v4 as uuidv4 } from 'uuid';
+import { type EgressHttp, egressHttp } from '../kiro/egress.js';
 import { applyRetryHeaders } from '../kiro/retry-executor.js';
 import { getLogger } from '../shared/logger.js';
 import type { AccountPool } from './account-pool.js';
@@ -54,6 +55,8 @@ export interface LoginSessionView {
 
 interface LoginSession extends LoginSessionView {
   name?: string;
+  /** Egress the new account will use; the whole login already goes through it. */
+  egress: string;
   clientId: string;
   clientSecret: string;
   deviceCode: string;
@@ -83,7 +86,11 @@ export class DeviceLoginManager {
     const region = (input.region?.trim() || 'us-east-1').toLowerCase();
     if (!/^[a-z]{2}(-gov)?-[a-z]+-\d$/.test(region)) throw new Error(`invalid region: ${region}`);
 
+    // Pick the new account's egress now, so its very first upstream call already leaves there.
+    const egress = this.#pool.leastUsedEgress();
+    const http = egressHttp(egress);
     const reg = await oidcPost<{ clientId: string; clientSecret: string }>(
+      http,
       region,
       'client/register',
       {
@@ -101,7 +108,7 @@ export class DeviceLoginManager {
       verificationUriComplete?: string;
       expiresIn: number;
       interval?: number;
-    }>(region, 'device_authorization', {
+    }>(http, region, 'device_authorization', {
       clientId: reg.clientId,
       clientSecret: reg.clientSecret,
       startUrl,
@@ -113,6 +120,7 @@ export class DeviceLoginManager {
       startUrl,
       region,
       name: input.name,
+      egress,
       userCode: auth.userCode,
       verificationUri: auth.verificationUri,
       verificationUriComplete: auth.verificationUriComplete,
@@ -124,7 +132,7 @@ export class DeviceLoginManager {
     };
     this.#sessions.set(session.id, session);
     this.#schedule(session);
-    getLogger().info({ msg: 'device login started', session: session.id, region });
+    getLogger().info({ msg: 'device login started', session: session.id, region, egress });
     return view(session);
   }
 
@@ -153,7 +161,7 @@ export class DeviceLoginManager {
     }
     let token: { accessToken: string; refreshToken?: string; expiresIn?: number };
     try {
-      token = await oidcPost(s.region, 'token', {
+      token = await oidcPost(egressHttp(s.egress), s.region, 'token', {
         clientId: s.clientId,
         clientSecret: s.clientSecret,
         grantType: DEVICE_GRANT,
@@ -181,11 +189,12 @@ export class DeviceLoginManager {
     }
     if (s.status !== 'pending') return;
     try {
-      const profile = await resolveProfile(token.accessToken, s.startUrl);
+      const profile = await resolveProfile(token.accessToken, s.startUrl, egressHttp(s.egress));
       const result = await this.#pool.addAccount({
         name: s.name,
         source: isBuilderIdStartUrl(s.startUrl) ? 'builder-id' : 'idc',
         startUrl: s.startUrl,
+        egress: s.egress,
         credentials: {
           accessToken: token.accessToken,
           refreshToken: token.refreshToken,
@@ -260,7 +269,12 @@ class OidcError extends Error {
   }
 }
 
-async function oidcPost<T>(region: string, path: string, body: unknown): Promise<T> {
+async function oidcPost<T>(
+  http: EgressHttp,
+  region: string,
+  path: string,
+  body: unknown,
+): Promise<T> {
   const host = `oidc.${region}.amazonaws.com`;
   const headers: Record<string, string> = { 'content-type': 'application/json', host };
   applyRetryHeaders(headers, uuidv4(), 1, { maxAttempts: 4, kiroAttemptHeader: false });
@@ -268,6 +282,7 @@ async function oidcPost<T>(region: string, path: string, body: unknown): Promise
     headers,
     timeout: 30_000,
     validateStatus: () => true,
+    ...http,
   });
   if (response.status >= 200 && response.status < 300) return response.data as T;
   const data = (response.data ?? {}) as {
