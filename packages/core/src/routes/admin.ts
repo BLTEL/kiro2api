@@ -8,9 +8,10 @@
 import axios from 'axios';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { MODELS } from '../claude/models-catalog.js';
-import { egressDisplayUrl, egressHttp, egressNames, markEgressUp } from '../kiro/egress.js';
+import { egressHttp, egressIds, markEgressUp } from '../kiro/egress.js';
 import type { AccountPool } from '../pool/account-pool.js';
 import type { DeviceLoginManager } from '../pool/device-login.js';
+import { type EgressRegistry, NotFoundError } from '../pool/egress-registry.js';
 import { parseImport } from '../pool/import-credentials.js';
 import type { RequestLogFilter, RequestLogStore } from '../request-log/store.js';
 import { createApiKeyAuthHook } from '../shared/auth-hook.js';
@@ -22,6 +23,7 @@ export interface AdminRouteDeps {
   apiKey: string;
   pool: AccountPool;
   logins: DeviceLoginManager;
+  egress: EgressRegistry;
   /** Absent when the request log is off (`KIRO2CLAUDE_REQUEST_LOG_DAYS=0` or the file could not be opened). */
   requestLog?: RequestLogStore;
 }
@@ -66,30 +68,30 @@ const EGRESS_PROBE_URL = 'https://api.ipify.org?format=json';
 const EGRESS_PROBE_TIMEOUT_MS = 10_000;
 
 interface EgressProbe {
-  name: string;
+  id: string;
   ok: boolean;
   ip?: string;
   ms?: number;
   error?: string;
 }
 
-async function probeEgress(name: string): Promise<EgressProbe> {
+async function probeEgress(id: string): Promise<EgressProbe> {
   const start = Date.now();
   try {
     const r = await axios.get<{ ip?: string }>(EGRESS_PROBE_URL, {
       timeout: EGRESS_PROBE_TIMEOUT_MS,
       validateStatus: () => true,
-      ...egressHttp(name),
+      ...egressHttp(id),
     });
     const ms = Date.now() - start;
     if (r.status !== 200 || typeof r.data?.ip !== 'string') {
-      return { name, ok: false, ms, error: `HTTP ${r.status}` };
+      return { id, ok: false, ms, error: `HTTP ${r.status}` };
     }
-    markEgressUp(name);
-    return { name, ok: true, ip: r.data.ip, ms };
+    markEgressUp(id);
+    return { id, ok: true, ip: r.data.ip, ms };
   } catch (e) {
     return {
-      name,
+      id,
       ok: false,
       ms: Date.now() - start,
       error: e instanceof Error ? e.message : String(e),
@@ -113,7 +115,7 @@ export async function registerAdminRoutes(
   app: FastifyInstance,
   deps: AdminRouteDeps,
 ): Promise<void> {
-  const { pool, logins } = deps;
+  const { pool, logins, egress } = deps;
 
   app.get('/', async (_request, reply) => {
     reply
@@ -283,14 +285,69 @@ export async function registerAdminRoutes(
         return { results };
       });
 
-      api.get('/egress', async () => ({
-        egress: pool.egressOverview().map((e) => ({ ...e, url: egressDisplayUrl(e.name) })),
-      }));
+      api.get('/egress', async () => {
+        const counts = new Map(pool.egressOverview().map((e) => [e.id, e]));
+        return {
+          egress: egress.list().map((e) => {
+            const c = counts.get(e.id);
+            return {
+              ...e,
+              enabled: c?.enabled ?? 0,
+              total: c?.total ?? 0,
+              downUntil: c?.downUntil,
+            };
+          }),
+        };
+      });
+
+      api.post<{ Body: { name?: unknown; link?: unknown } }>('/egress', async (request, reply) => {
+        const { name, link } = request.body ?? {};
+        if (typeof name !== 'string' || typeof link !== 'string') {
+          return fail(reply, 400, '要填名称和链接');
+        }
+        try {
+          return { egress: await egress.add(name, link) };
+        } catch (e) {
+          return fail(reply, 400, e);
+        }
+      });
+
+      api.patch<IdParams & { Body: { name?: unknown; link?: unknown } }>(
+        '/egress/:id',
+        async (request, reply) => {
+          const { name, link } = request.body ?? {};
+          if (
+            (name !== undefined && typeof name !== 'string') ||
+            (link !== undefined && typeof link !== 'string')
+          ) {
+            return fail(reply, 400, 'name / link must be strings');
+          }
+          try {
+            return {
+              egress: await egress.update(request.params.id, {
+                name,
+                link: link?.trim() ? link : undefined,
+              }),
+            };
+          } catch (e) {
+            return fail(reply, e instanceof NotFoundError ? 404 : 400, e);
+          }
+        },
+      );
+
+      api.delete<IdParams>('/egress/:id', async (request, reply) => {
+        try {
+          await egress.remove(request.params.id);
+        } catch (e) {
+          return fail(reply, e instanceof NotFoundError ? 404 : 400, e);
+        }
+        return { ok: true, moved: pool.releaseEgress(request.params.id) };
+      });
 
       api.post('/egress/balance', async () => pool.balanceEgress());
 
       api.post('/egress/test', async () => ({
-        results: await Promise.all(egressNames().map((n) => probeEgress(n))),
+        results: await Promise.all(egressIds().map((id) => probeEgress(id))),
       }));
 
       api.post<{ Body: { startUrl?: unknown; region?: unknown; name?: unknown } }>(

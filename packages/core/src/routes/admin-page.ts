@@ -165,7 +165,10 @@ th.act, td.act { width: 1%; white-space: nowrap; text-align: right; }
 .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--panel);
   padding: 8px 14px; border-radius: 8px; font-size: 13px; z-index: 60; }
 .egress-sel { padding: 3px 6px; font-size: 12px; }
-table.egress { min-width: 640px; }
+table.egress { min-width: 760px; }
+.egress-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.egress-add #egName { width: 160px; }
+.egress-add #egLink { flex: 1; min-width: 260px; }
 table.egress td.n, table.egress th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .hidden { display: none !important; }
 a { color: var(--accent); }
@@ -337,7 +340,7 @@ a { color: var(--accent); }
       <div id="addMsg" class="msg"></div>
     </section>
 
-    <section class="panel hidden" id="egressPanel">
+    <section class="panel" id="egressPanel">
       <div class="panel-head">
         <h2>出口分流</h2>
         <div class="spacer"></div>
@@ -347,12 +350,18 @@ a { color: var(--accent); }
       <div class="table-wrap">
         <table class="egress">
           <thead><tr>
-            <th>出口</th><th>代理地址</th><th class="n">启用账号</th><th class="n">全部账号</th><th>状态</th><th>出口 IP</th><th class="n">延迟</th>
+            <th>名称</th><th>节点</th><th class="n">启用账号</th><th class="n">全部账号</th><th>状态</th><th>出口 IP</th><th class="n">延迟</th><th class="act">操作</th>
           </tr></thead>
           <tbody id="egressRows"></tbody>
         </table>
       </div>
-      <p class="hint">每个账号的全部上游请求（对话、刷新 token、查额度、登录）都从它自己的出口发出。「均分」只动启用中的账号，尽量少挪动；新加的号和到期自动启用的号会分到账号最少的出口。出口连不上时，它上面的号暂停 30 秒、请求换到别的号，不会改走直连。单个账号的出口在下面账号列表里改。</p>
+      <div class="egress-add">
+        <input id="egName" placeholder="名称，比如 新加坡1" maxlength="32" aria-label="出口名称">
+        <input id="egLink" placeholder="粘贴 vless://… 或 socks5://… 链接" autocomplete="off" spellcheck="false" aria-label="代理链接">
+        <button id="egAdd" class="primary">添加出口</button>
+      </div>
+      <div id="egMsg" class="msg"></div>
+      <p class="hint">添加：填名称、粘贴节点链接（vless:// 或 socks5://），点「添加出口」，能连上才会保存。删除出口时，它上面的号自动分到账号最少的出口。每个账号的全部上游请求（对话、刷新 token、查额度、登录）都从它自己的出口发出。「均分」只动启用中的账号，尽量少挪动；新加的号和到期自动启用的号会分到账号最少的出口。出口连不上时，它上面的号暂停 30 秒、请求换到别的号，不会改走直连。单个账号的出口在下面账号列表里改。</p>
     </section>
 
     <section class="panel">
@@ -453,28 +462,38 @@ a { color: var(--accent); }
   var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite' };
   var egressList = [];
   var egressProbe = {};
-  function egressLabel(n) { return n === 'direct' ? '直连' : n; }
+  function egressById(id) {
+    for (var i = 0; i < egressList.length; i++) if (egressList[i].id === id) return egressList[i];
+    return null;
+  }
+  function egressLabel(id) { var e = egressById(id); return e ? e.name : (id === 'direct' ? '直连' : id); }
   function egressCell(a) {
     if (egressList.length <= 1) return '<span class="sub">直连</span>';
+    var known = !!egressById(a.egress);
     var sel = '<select class="egress-sel" data-act="egress" data-id="' + esc(a.id) + '" aria-label="' + esc(a.name) + ' 的出口">'
+      + (known ? '' : '<option value="" selected>（已删除）</option>')
       + egressList.map(function (e) {
-        return '<option value="' + esc(e.name) + '"' + (e.name === a.egress ? ' selected' : '') + '>' + esc(egressLabel(e.name)) + '</option>';
+        return '<option value="' + esc(e.id) + '"' + (e.id === a.egress ? ' selected' : '') + '>' + esc(e.name) + '</option>';
       }).join('') + '</select>';
     return sel + (a.egressDownUntil ? '<div class="sub" style="color:var(--bad)">出口不通，' + fmtUntil(a.egressDownUntil) + '后重试</div>' : '');
   }
   function renderEgress() {
-    $('egressPanel').classList.toggle('hidden', egressList.length <= 1);
     $('egressRows').innerHTML = egressList.map(function (e) {
-      var p = egressProbe[e.name];
-      var st = e.downUntil ? '<span class="chip disabled">暂停</span><div class="sub">连接失败，' + fmtUntil(e.downUntil) + '后重试</div>'
+      var p = egressProbe[e.id];
+      var st = !e.ready ? '<span class="chip disabled">未运行</span><div class="sub" title="' + esc(e.error) + '">' + esc((e.error || '正在启动').slice(0, 60)) + '</div>'
+        : e.downUntil ? '<span class="chip disabled">暂停</span><div class="sub">连接失败，' + fmtUntil(e.downUntil) + '后重试</div>'
         : p && !p.ok ? '<span class="chip disabled">不通</span><div class="sub" title="' + esc(p.error) + '">' + esc((p.error || '').slice(0, 60)) + '</div>'
         : p && p.ok ? '<span class="chip ok">正常</span>' : '<span class="sub">未测试</span>';
-      return '<tr><td><b>' + esc(egressLabel(e.name)) + '</b></td>'
-        + '<td class="mono">' + esc(e.url || '本机网络') + '</td>'
+      var acts = e.kind === 'direct' ? '' : '<button data-eg="rename" data-id="' + esc(e.id) + '">改名</button> '
+        + '<button data-eg="link" data-id="' + esc(e.id) + '">换链接</button> '
+        + '<button data-eg="delete" data-id="' + esc(e.id) + '" class="danger">删除</button>';
+      return '<tr><td><b>' + esc(e.name) + '</b></td>'
+        + '<td class="mono">' + esc(e.summary) + '</td>'
         + '<td class="n">' + e.enabled + '</td><td class="n">' + e.total + '</td>'
         + '<td>' + st + '</td>'
         + '<td class="mono">' + esc(p && p.ip ? p.ip : '-') + '</td>'
-        + '<td class="n">' + (p && p.ms != null ? fmtMs(p.ms) : '-') + '</td></tr>';
+        + '<td class="n">' + (p && p.ms != null ? fmtMs(p.ms) : '-') + '</td>'
+        + '<td class="act">' + acts + '</td></tr>';
     }).join('');
   }
   var accountsById = {};
@@ -608,7 +627,7 @@ a { color: var(--accent); }
     var b = this; b.disabled = true; b.textContent = '测试中…';
     api('POST', '/egress/test').then(function (r) {
       egressProbe = {};
-      r.results.forEach(function (x) { egressProbe[x.name] = x; });
+      r.results.forEach(function (x) { egressProbe[x.id] = x; });
       var ips = r.results.filter(function (x) { return x.ok; }).map(function (x) { return x.ip; });
       var dup = ips.length !== ips.filter(function (ip, i) { return ips.indexOf(ip) === i; }).length;
       toast(dup ? '注意：有出口的 IP 相同' : '测试完成');
@@ -616,6 +635,39 @@ a { color: var(--accent); }
     }).catch(function (e) { if (e.message !== 'unauthorized') toast('测试失败：' + e.message); })
       .then(function () { b.disabled = false; b.textContent = '测试出口'; });
   };
+  function egMsg(t) { $('egMsg').textContent = t || ''; }
+  $('egAdd').onclick = function () {
+    var name = $('egName').value.trim(), link = $('egLink').value.trim();
+    if (!name || !link) { egMsg('要填名称和链接'); return; }
+    var b = this; b.disabled = true; b.textContent = '连接中…'; egMsg('');
+    api('POST', '/egress', { name: name, link: link }).then(function (r) {
+      $('egName').value = ''; $('egLink').value = '';
+      toast('已添加出口「' + r.egress.name + '」，点「均分」把账号分过去');
+      return load();
+    }).catch(function (e) { if (e.message !== 'unauthorized') egMsg('添加失败：' + e.message); })
+      .then(function () { b.disabled = false; b.textContent = '添加出口'; });
+  };
+  $('egressRows').addEventListener('click', function (ev) {
+    var btn = ev.target.closest('button[data-eg]'); if (!btn) return;
+    var e = egressById(btn.getAttribute('data-id')); if (!e) return;
+    var act = btn.getAttribute('data-eg');
+    var req;
+    if (act === 'rename') {
+      var n = prompt('新名称', e.name); if (!n || n.trim() === e.name) return;
+      req = api('PATCH', '/egress/' + e.id, { name: n.trim() }).then(function () { toast('已改名为「' + n.trim() + '」'); });
+    } else if (act === 'link') {
+      var l = prompt('粘贴「' + e.name + '」的新链接（vless:// 或 socks5://），上面的账号不变'); if (!l || !l.trim()) return;
+      req = api('PATCH', '/egress/' + e.id, { link: l.trim() }).then(function () { toast('「' + e.name + '」已换成新链接'); });
+    } else if (act === 'delete') {
+      if (!confirm('删除出口「' + e.name + '」？它上面的 ' + e.total + ' 个账号会分到账号最少的出口。')) return;
+      req = api('DELETE', '/egress/' + e.id).then(function (r) { toast('已删除，挪动了 ' + r.moved + ' 个启用中的账号'); });
+    } else return;
+    btn.disabled = true;
+    req.then(load).catch(function (err) {
+      btn.disabled = false;
+      if (err.message !== 'unauthorized') toast('操作失败：' + err.message);
+    });
+  });
   $('egressBalance').onclick = function () {
     var n = egressList.length;
     var total = egressList.reduce(function (sum, e) { return sum + e.enabled; }, 0);

@@ -21,7 +21,6 @@ import { runStartupAutoCapture } from './kiro/auto-capture.js';
 import { runBootstrapLogin } from './kiro/bootstrap-login.js';
 import { verifyInstalledKiroCliVersion } from './kiro/cli-version.js';
 import { loadCredentialsFromEnv } from './kiro/credentials-loader.js';
-import { egressDisplayUrl, egressNames, initEgress, parseEgressSpecs } from './kiro/egress.js';
 import { setReasoningTokenStore } from './kiro/prompt-tokens.js';
 import { KiroProvider } from './kiro/provider.js';
 import { SingleTokenManager } from './kiro/token-manager.js';
@@ -32,6 +31,7 @@ import { CapabilityRegistry, discoverPlugins, HookBus } from './plugin-host/inde
 import { AccountPool, placeholderName } from './pool/account-pool.js';
 import { AccountStore } from './pool/account-store.js';
 import { DeviceLoginManager } from './pool/device-login.js';
+import { EgressRegistry } from './pool/egress-registry.js';
 import { entryFromDraft, RequestLogStore } from './request-log/store.js';
 import { requestLogUsage } from './request-log/usage.js';
 import { registerAdminRoutes } from './routes/admin.js';
@@ -134,19 +134,25 @@ async function main(): Promise<void> {
 
   const apiKey = config.apiKey;
 
-  // 2.5. 号池出口(KIRO2CLAUDE_EGRESS):每个账号走自己的出口,配置错了直接拒绝启动。
-  try {
-    initEgress(parseEgressSpecs(config.egress), config.upstreamMaxSockets);
-  } catch (e) {
-    logger.error(`出口配置无效: ${(e as Error).message}`);
-    process.exit(1);
-  }
-  if (egressNames().length > 1) {
-    const list = egressNames()
-      .slice(1)
-      .map((n) => `${n}=${egressDisplayUrl(n)}`)
-      .join(', ');
-    logger.info(`号池出口：direct, ${list}`);
+  // 2.5. 号池出口(/admin「出口分流」里添加,存在 accounts 文件同目录的 egress.json):
+  // 每个账号走自己的出口。要在账号刷新 token 之前起好,vless 节点等各自的 xray 就绪。
+  let egress: EgressRegistry | undefined;
+  if (poolMode) {
+    egress = new EgressRegistry(
+      path.join(path.dirname(path.resolve(config.accountsFile ?? 'accounts.json')), 'egress.json'),
+      { maxSockets: config.upstreamMaxSockets },
+    );
+    try {
+      await egress.start();
+    } catch (e) {
+      logger.error(`读取出口文件 ${egress.filePath} 失败: ${(e as Error).message}`);
+      process.exit(1);
+    }
+    const rows = egress.list();
+    if (rows.length > 1) {
+      const list = rows.map((r) => `${r.name}(${r.summary}${r.ready ? '' : ',未就绪'})`).join(', ');
+      logger.info(`号池出口：${list}`);
+    }
   }
 
   // 3. 构建 token 来源（单凭据 SingleTokenManager 或号池 AccountPool）和 KiroProvider
@@ -477,12 +483,13 @@ async function main(): Promise<void> {
     { prefix: '/kiro' },
   );
 
-  if (pool && config.adminKey) {
+  if (pool && egress && config.adminKey) {
     const adminDeps = {
       adminKey: config.adminKey,
       apiKey,
       pool,
       logins: new DeviceLoginManager(pool),
+      egress,
       requestLog,
     };
     await app.register(
@@ -589,6 +596,7 @@ async function main(): Promise<void> {
       logger.error(`关闭服务器失败: ${(e as Error).message}`);
     }
     requestLog?.close();
+    egress?.stopAll();
     process.exit(0);
   };
 

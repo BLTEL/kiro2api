@@ -18,12 +18,6 @@ export interface Config {
   adminKey?: string;
   /** JSON file holding pool accounts. Defaults to `accounts.json` in the working directory. */
   accountsFile?: string;
-  /**
-   * 号池出口(`KIRO2CLAUDE_EGRESS`):逗号分隔的 `name=socks5h://host:port`,启动期由
-   * `parseEgressSpecs` 校验。账号的全部上游流量(对话、刷新、额度、模型列表、登录)都走它
-   * 自己的出口;未分配 = `direct`。见 `kiro/egress.ts`。
-   */
-  egress?: string;
   /** SQLite file for the `/admin` request log. Defaults to `requests.db` next to the accounts file. */
   requestLogFile?: string;
   /** Days of request log to keep (default 30). 0 turns the request log off. Pool mode with an admin key only. */

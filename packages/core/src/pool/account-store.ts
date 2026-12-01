@@ -66,8 +66,8 @@ export interface StoredAccount {
    */
   autoEnableAt?: string;
   /**
-   * Network exit for everything this account sends upstream (`kiro/egress.ts`): `direct` or a
-   * name from `KIRO2CLAUDE_EGRESS`. Absent = never assigned, which behaves as `direct`.
+   * Network exit for everything this account sends upstream (`kiro/egress.ts`): `direct` or an
+   * egress id from egress.json (pool/egress-registry.ts). Absent = never assigned = `direct`.
    */
   egress?: string;
   stats: AccountStats;

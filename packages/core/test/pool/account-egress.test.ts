@@ -8,8 +8,12 @@ import {
   EGRESS_DOWN_MS,
   egressHttp,
   egressUsable,
-  initEgress,
-  parseEgressSpecs,
+  registerEgress,
+  removeEgressOutlet,
+  resetEgress,
+  setEgressOutlet,
+  setEgressReady,
+  socksAgent,
 } from '../../src/kiro/egress.js';
 import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
 import { RetryExecutor } from '../../src/kiro/retry-executor.js';
@@ -30,11 +34,6 @@ const config = {
   loginLicense: 'pro',
   loginTimeoutMs: 300_000,
 } as Config;
-
-const SPECS = [
-  { name: 'sgnew', url: 'socks5h://xray:1081' },
-  { name: 'sg', url: 'socks5h://xray:1082' },
-];
 
 function credentials(id: string): KiroCredentials {
   return {
@@ -75,12 +74,13 @@ beforeEach(() => {
   vi.spyOn(SingleTokenManager.prototype, 'listAvailableModels').mockRejectedValue(
     new Error('no upstream in tests'),
   );
-  initEgress(SPECS, 10);
+  setEgressOutlet('sgnew', socksAgent('socks5h://127.0.0.1:1081', 10));
+  setEgressOutlet('sg', socksAgent('socks5h://127.0.0.1:1082', 10));
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
-  initEgress([], 10);
+  resetEgress();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -91,23 +91,6 @@ function makePool(accounts: StoredAccount[]): { pool: AccountPool; store: Accoun
   return { pool: new AccountPool(config, store), store };
 }
 
-describe('parseEgressSpecs', () => {
-  it('parses name=url pairs in order and ignores blanks', () => {
-    expect(parseEgressSpecs(' sgnew=socks5h://xray:1081 , ,sg=socks5h://xray:1082')).toEqual(SPECS);
-    expect(parseEgressSpecs(undefined)).toEqual([]);
-    expect(parseEgressSpecs('  ')).toEqual([]);
-  });
-
-  it('rejects reserved, duplicate, malformed and non-SOCKS entries', () => {
-    expect(() => parseEgressSpecs('direct=socks5h://x:1')).toThrow(/reserved/);
-    expect(() => parseEgressSpecs('a=socks5h://x:1,a=socks5h://y:2')).toThrow(/duplicated/);
-    expect(() => parseEgressSpecs('no-equals')).toThrow(/name=url/);
-    expect(() => parseEgressSpecs('Bad Name=socks5h://x:1')).toThrow(/must match/);
-    expect(() => parseEgressSpecs('a=http://x:1')).toThrow(/socks5h/);
-    expect(() => parseEgressSpecs('a=socks5h://x')).toThrow(/socks5h/);
-  });
-});
-
 describe('egress agents', () => {
   it('direct uses the default agent; a proxied egress gets its SOCKS agent and no env proxy', () => {
     expect(egressHttp(undefined)).toEqual({});
@@ -117,6 +100,16 @@ describe('egress agents', () => {
     expect(http.proxy).toBe(false);
     expect(egressHttp('sgnew').httpsAgent).toBe(http.httpsAgent);
     expect(() => egressHttp('gone')).toThrow(/not configured/);
+  });
+
+  it('an egress whose xray is not up yet is known but not usable', () => {
+    registerEgress('late');
+    expect(egressUsable('late')).toBe(false);
+    expect(() => egressHttp('late')).toThrow(/not started/);
+    setEgressOutlet('late', socksAgent('socks5h://127.0.0.1:1090', 10));
+    expect(egressUsable('late')).toBe(true);
+    setEgressReady('late', false);
+    expect(egressUsable('late')).toBe(false);
   });
 });
 
@@ -131,7 +124,7 @@ describe('AccountPool egress split', () => {
     expect(r.moved).toBe(12);
     expect(store.get('a99')?.egress).toBeUndefined();
 
-    const overview = Object.fromEntries(pool.egressOverview().map((e) => [e.name, e.enabled]));
+    const overview = Object.fromEntries(pool.egressOverview().map((e) => [e.id, e.enabled]));
     expect(overview).toEqual({ direct: 7, sgnew: 6, sg: 6 });
 
     // Persisted, and a second run moves nothing.
@@ -167,6 +160,23 @@ describe('AccountPool egress split', () => {
     expect(pool.update('a1', { egress: 'sg' })).toBe(true);
     expect(pool.list().find((a) => a.id === 'a1')?.egress).toBe('sg');
     expect(() => pool.update('a1', { egress: 'nope' })).toThrow(/unknown egress/);
+  });
+
+  it('removing an egress spreads its enabled accounts over the rest', () => {
+    const { pool, store } = makePool([
+      account('a1', { egress: 'direct' }),
+      account('a2', { egress: 'sgnew' }),
+      account('a3', { egress: 'sg' }),
+      account('a4', { egress: 'sg' }),
+      account('a5', { egress: 'sg' }),
+      account('a6', { egress: 'sg', enabled: false }),
+    ]);
+    removeEgressOutlet('sg');
+    expect(pool.releaseEgress('sg')).toBe(3);
+    const counts = Object.fromEntries(pool.egressOverview().map((e) => [e.id, e.enabled]));
+    expect(counts).toEqual({ direct: 3, sgnew: 2 });
+    // The disabled one gets an egress when it is enabled again.
+    expect(store.get('a6')?.egress).toBeUndefined();
   });
 
   it('an account whose egress was removed from the configuration is not picked', async () => {

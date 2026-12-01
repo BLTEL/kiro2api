@@ -198,9 +198,6 @@ export const envSchema = z.object({
   // Account pool + admin panel. Either one enables pool mode (see Config.adminKey).
   KIRO2CLAUDE_ADMIN_KEY: optionalString(),
   KIRO2CLAUDE_ACCOUNTS_FILE: optionalString(),
-  // 号池出口:逗号分隔的 name=socks5h://host:port。每个账号的全部上游流量走它自己的出口
-  // (未分配 = direct 本机直连),出口连不上时不回退直连。见 kiro/egress.ts。
-  KIRO2CLAUDE_EGRESS: optionalString(),
   // Request log behind /admin: SQLite file (default requests.db next to the accounts file)
   // and retention in days (0 = off).
   KIRO2CLAUDE_REQUEST_LOG_FILE: optionalString(),
@@ -314,7 +311,6 @@ export function envToConfig(env: ParsedEnv): Config {
     sqliteDbPath: env.KIRO2CLAUDE_SQLITE_DB_PATH,
     adminKey: env.KIRO2CLAUDE_ADMIN_KEY,
     accountsFile: env.KIRO2CLAUDE_ACCOUNTS_FILE,
-    egress: env.KIRO2CLAUDE_EGRESS,
     requestLogFile: env.KIRO2CLAUDE_REQUEST_LOG_FILE,
     requestLogDays: env.KIRO2CLAUDE_REQUEST_LOG_DAYS,
     poolMaxInflight: env.KIRO2CLAUDE_POOL_MAX_INFLIGHT,

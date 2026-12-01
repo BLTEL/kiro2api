@@ -74,7 +74,7 @@ import type { LoadedCredentials } from '../kiro/credentials-loader.js';
 import {
   DIRECT_EGRESS,
   egressDownUntil,
-  egressNames,
+  egressIds,
   egressOf,
   egressUsable,
   isKnownEgress,
@@ -287,7 +287,7 @@ export interface NewAccount {
 
 /** One row of the egress overview on the admin page. */
 export interface EgressView {
-  name: string;
+  id: string;
   /** Enabled accounts on this egress (what the even split balances). */
   enabled: number;
   /** All accounts on this egress, disabled ones included. */
@@ -705,15 +705,15 @@ export class AccountPool implements TokenSource {
   /** Every configured egress with how many accounts use it. */
   egressOverview(): EgressView[] {
     const now = Date.now();
-    return egressNames().map((name) => {
+    return egressIds().map((id) => {
       let enabled = 0;
       let total = 0;
       for (const s of this.#slots.values()) {
-        if (egressOf(s.account.egress) !== name) continue;
+        if (egressOf(s.account.egress) !== id) continue;
         total++;
         if (s.account.enabled) enabled++;
       }
-      return { name, enabled, total, downUntil: downIso(name, now) };
+      return { id, enabled, total, downUntil: downIso(id, now) };
     });
   }
 
@@ -723,7 +723,7 @@ export class AccountPool implements TokenSource {
     let bestCount = Number.POSITIVE_INFINITY;
     for (const row of this.egressOverview()) {
       if (row.enabled < bestCount) {
-        best = row.name;
+        best = row.id;
         bestCount = row.enabled;
       }
     }
@@ -737,7 +737,7 @@ export class AccountPool implements TokenSource {
    * Disabled accounts are left where they are.
    */
   balanceEgress(): { moved: number; counts: Record<string, number> } {
-    const names = egressNames();
+    const names = egressIds();
     const enabled = [...this.#slots.values()]
       .filter((s) => s.account.enabled)
       .sort((a, b) => a.account.createdAt.localeCompare(b.account.createdAt));
@@ -767,9 +767,33 @@ export class AccountPool implements TokenSource {
     return { moved, counts };
   }
 
+  /**
+   * An egress was removed: its enabled accounts go one by one to the least used egress left,
+   * its disabled ones get one when they are enabled again. Returns how many were moved.
+   */
+  releaseEgress(id: string): number {
+    let moved = 0;
+    const slots = [...this.#slots.values()]
+      .filter((s) => s.account.egress === id)
+      .sort((a, b) => a.account.createdAt.localeCompare(b.account.createdAt));
+    // Accounts still pointing at the removed id count nowhere, so each pick sees the real load.
+    for (const s of slots) {
+      if (!s.account.enabled) {
+        s.account.egress = undefined;
+        continue;
+      }
+      moved++;
+      // Only `direct` left: unassigned, which is direct.
+      s.account.egress = egressIds().length > 1 ? this.leastUsedEgress() : undefined;
+    }
+    if (slots.length > 0) this.#store.saveNow();
+    getLogger().info({ msg: 'pool egress released', egress: id, moved });
+    return moved;
+  }
+
   /** Give an account that never had an egress the least used one, before it talks upstream. */
   #ensureEgress(slot: Slot): void {
-    if (slot.account.egress !== undefined || egressNames().length <= 1) return;
+    if (slot.account.egress !== undefined || egressIds().length <= 1) return;
     slot.account.egress = this.leastUsedEgress();
     this.#store.saveNow();
     getLogger().info({
@@ -824,7 +848,7 @@ export class AccountPool implements TokenSource {
       egress:
         input.egress !== undefined && isKnownEgress(input.egress)
           ? input.egress
-          : egressNames().length > 1
+          : egressIds().length > 1
             ? this.leastUsedEgress()
             : undefined,
       stats: emptyStats(),

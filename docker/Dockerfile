@@ -264,6 +264,10 @@ COPY --chown=kiro:kiro scripts ./scripts
 # 就能直接 spawn。权限由 install -Dm755 保证。
 COPY --from=kiro-cli-fetcher /out/usr/local/bin/ /usr/local/bin/
 
+# xray：号池「出口分流」把管理页添加的 vless:// 节点各起一个 xray 进程，转成 127.0.0.1 上的
+# SOCKS 口（src/pool/xray-process.ts）。静态 Go 二进制，按目标架构取官方镜像里的那一个。
+COPY --from=ghcr.io/xtls/xray-core:26.11.9 /usr/local/bin/xray /usr/local/bin/xray
+
 # 数据目录：
 #   - /data：通用工作目录，供用户按需挂载（例如放日志、导出文件等）
 #   - /home/kiro/.local/share/kiro-cli：kiro-cli 在 Linux 下的标准 SQLite DB
