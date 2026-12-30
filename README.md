@@ -1,26 +1,18 @@
 # kiro2api
 
-把 Kiro 账号变成 Claude / OpenAI 格式的 API，可以同时挂多个账号轮流用，并且带一个网页管理后台。
+kiro2api 是由 [BLTEL](https://github.com/BLTEL) 维护的 Kiro 多账号 API 网关。一次部署即可接入 Claude Messages、OpenAI Chat Completions 和 Responses API，在网页后台管理账号、查看额度和排查请求失败原因。
 
-> **说明**：本项目基于 [yupanzi/kiro2claude](https://github.com/yupanzi/kiro2claude)（MIT 协议）。请求转换、思考处理、计费统计等核心部分都来自原项目，我在它上面加了号池和网页后台，相当于给它做了一个前端。原项目的完整说明保留在 [docs/README.kiro2claude.md](docs/README.kiro2claude.md)。
->
-> 非官方项目，和 AWS、Amazon、Anthropic、Kiro 都没有关系。仅供学习研究，使用第三方代理可能违反 Kiro 的服务条款，风险自负。
+- **账号管理** 支持网页登录、批量导入和导出。导入时自动查找缺失的账号配置，额度验证成功后保存。
+- **请求分配** 优先让同一会话使用同一账号，根据模型权限、剩余额度和账号状态分配新请求。
+- **用量统计** 分开显示月度额度和额外积分，支持按账号、模型和时间筛选请求日志。
+- **Docker 部署** 支持 Linux AMD64 和 ARM64。
 
-## 和原版 kiro2claude 有什么不同
-
-| | kiro2claude | kiro2api |
-|---|---|---|
-| 账号数量 | 1 个（kiro-cli 登录后的 SQLite） | 多个，自动轮流使用 |
-| 添加账号 | 命令行登录 | 网页上点按钮登录，或粘贴凭据 |
-| 账号状态、额度 | 看日志 | 网页上一眼看到 |
-| 某个账号被限流或额度用完 | 请求直接失败 | 自动换下一个账号重试 |
-| 服务器架构 | 只有 x86 | x86 和 arm64 都能构建 |
-| 模型列表 | 每个模型另有一个 `-thinking` 版本 | 和 Kiro 上游实际提供的模型一一对应 |
+> 本项目由社区独立维护，与 AWS、Amazon、Anthropic 和 Kiro 无官方关联。请遵守相关服务条款，妥善保管凭据。
 
 ## 快速开始（Docker）
 
 ```bash
-git clone https://github.com/Peteroooooooo/kiro2api.git
+git clone https://github.com/BLTEL/kiro2api.git
 cd kiro2api
 ./scripts/docker-build.sh -t kiro2api        # 自动识别 x86 / arm64
 
@@ -31,11 +23,11 @@ docker run -d --name kiro2api --restart unless-stopped \
   -e KIRO2CLAUDE_ADMIN_KEY=换成你的后台密码 \
   -e KIRO2CLAUDE_ACCOUNTS_FILE=/data/accounts.json \
   -v "$PWD/data:/data" \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   kiro2api
 ```
 
-然后浏览器打开 `http://你的服务器:8080/admin`，输入后台密码。
+在本机打开 [管理后台](http://127.0.0.1:8080/admin)，输入后台密码。上面的命令只监听本机地址。部署到服务器时，可以通过 SSH 端口转发访问后台。
 
 两个密钥的区别：
 
@@ -52,6 +44,8 @@ docker run -d --name kiro2api --restart unless-stopped \
 
 GitHub、Google 登录的账号不支持。
 
+已导入的账号缺少 `profileArn` 时，启动服务或点击「查额度」会自动尝试补全。使用组织账号时请保留 Start URL。若显示「额度查询失败」，先检查账号配置和网络，再点「查额度」重试，无需反复导入。
+
 备注名可以不填，不填时账号列表和请求日志里都显示账号的邮箱。
 
 账号列表每一行的「⋯」里有「导出 JSON」，右上角有「导出全部」（包括已停用的账号）。导出的文件在另一台 kiro2api 的「粘贴或上传凭据」里上传就能导入，名字和 IdC 的 Start URL 会一起带过去。文件里有凭据明文，注意保管。
@@ -62,13 +56,13 @@ GitHub、Google 登录的账号不支持。
 
 后台最上面的「接入信息」里可以直接复制地址和密钥。
 
-- **Claude 格式**：`http://你的服务器:8080/claude`
-- **OpenAI 格式**：`http://你的服务器:8080/openai/v1`
+- **Claude 格式**：`http://127.0.0.1:8080/claude`
+- **OpenAI 格式**：`http://127.0.0.1:8080/openai/v1`
 
 Claude Code 示例：
 
 ```bash
-export ANTHROPIC_BASE_URL=http://你的服务器:8080/claude
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080/claude
 export ANTHROPIC_AUTH_TOKEN=你的API密钥
 claude
 ```
@@ -126,7 +120,7 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 | `KIRO2CLAUDE_REQUEST_LOG_FILE` | 请求日志文件，默认是 accounts 文件同目录的 `requests.db` |
 | `KIRO2CLAUDE_HOST` / `KIRO2CLAUDE_PORT` | 监听地址和端口，默认 `127.0.0.1:8080`，容器里要设成 `0.0.0.0` |
 
-其余变量和原版 kiro2claude 一样，见 [.env.example](.env.example)。
+完整配置见 [.env.example](.env.example)。
 
 `accounts.json` 里有账号凭据的明文，权限默认是 600，不要提交到代码仓库，也不要发给别人。
 
@@ -134,12 +128,12 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 
 ```bash
 pnpm install
-pnpm --filter @kiro2claude/core run build
+pnpm build
 pnpm --filter @kiro2claude/core test
 ```
 
 ## 协议
 
-MIT。原项目版权归 yupanzi，见 [LICENSE](LICENSE)。
+本项目采用 [MIT 许可证](LICENSE)。
 
-本地 Claude token 计数（`packages/core/src/tokenizer/claude/`）移植自 [sanderland/ctok](https://github.com/sanderland/ctok)（MIT，Copyright (c) 2026 Sander Land），许可文本见该目录下的 LICENSE。
+本地 Claude 分词器的许可与版权声明见 [分词器许可证](packages/core/src/tokenizer/claude/LICENSE)。

@@ -223,7 +223,7 @@ ARG KIRO2CLAUDE_CLI_VERSION
 # GITHUB_TOKEN 只对「已关联 repo」的 package 有写权限,缺这个 label 时首次
 # 推送一个全新 package 会 403 Forbidden。默认指向本仓,CI/fork 由 --build-arg
 # 覆盖成当前 repo(见 .releaserc.json publishCmd 传 $GITHUB_REPOSITORY)。
-ARG KIRO2CLAUDE_IMAGE_SOURCE=https://github.com/yupanzi/kiro2claude
+ARG KIRO2CLAUDE_IMAGE_SOURCE=https://github.com/BLTEL/kiro2api
 
 # 安装运行时必需的系统库 (libstdc++ 已在 slim 镜像中)
 # tini 用于优雅处理信号
@@ -248,6 +248,8 @@ RUN groupadd --system --gid 1001 kiro \
 
 # 应用代码目录
 WORKDIR /app
+COPY LICENSE ./LICENSE
+COPY packages/core/src/tokenizer/claude/LICENSE ./licenses/claude-tokenizer/LICENSE
 
 # 从 builder 阶段复制 pnpm deploy 导出的 self-contained app(/deploy)+ 已校验的 fixture
 # (fixture 还在 /build,deploy 不包含 fixtures)
@@ -308,8 +310,8 @@ ENV NODE_ENV=production \
     KIRO2CLAUDE_SQLITE_DB_PATH=/home/kiro/.local/share/kiro-cli/data.sqlite3
 
 # 在镜像 metadata 里也留一份版本信息
-LABEL org.opencontainers.image.title="kiro2claude" \
-      org.opencontainers.image.description="Claude API compatible proxy for Kiro (AWS CodeWhisperer)" \
+LABEL org.opencontainers.image.title="kiro2api" \
+      org.opencontainers.image.description="Kiro multi-account gateway for Claude and OpenAI APIs" \
       org.opencontainers.image.source="${KIRO2CLAUDE_IMAGE_SOURCE}" \
       kiro2claude.kiro-cli.version=${KIRO2CLAUDE_CLI_VERSION}
 

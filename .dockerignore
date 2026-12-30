@@ -10,6 +10,12 @@ coverage
 config.json
 config.test.json
 credentials.json
+/data/
+accounts.json
+accounts.json.*
+egress.json
+*.db-shm
+*.db-wal
 *.sqlite3
 *.db
 kiro_stats.json

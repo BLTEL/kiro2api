@@ -15,4 +15,4 @@
 
 ## 支持的版本
 
-只修最新的 `master` 与对应的 `ghcr.io/yupanzi/kiro2claude:latest` 镜像,不向旧 tag 回移。
+安全修复在 `main` 分支发布。请使用最新提交重新构建镜像。

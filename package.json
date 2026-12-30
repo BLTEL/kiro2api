@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yupanzi/kiro2claude.git"
+    "url": "https://github.com/BLTEL/kiro2api.git"
   },
   "type": "module",
   "packageManager": "pnpm@10.33.2",

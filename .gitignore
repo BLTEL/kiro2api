@@ -7,6 +7,12 @@ coverage/
 # ========== 本地配置与敏感数据 ==========
 # Kiro/AWS CodeWhisperer 凭据，含 refresh token
 credentials.json
+/data/
+accounts.json
+accounts.json.*
+egress.json
+*.db-shm
+*.db-wal
 credentials.json.*
 *.sqlite3
 *.db
