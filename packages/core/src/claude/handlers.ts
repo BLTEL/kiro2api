@@ -41,6 +41,20 @@ import type { CountTokensResponse, MessagesRequest } from './types.js';
 import { createErrorResponse } from './types.js';
 import { handleWebsearchRequest, hasWebSearchTool } from './websearch.js';
 
+/**
+ * 没有 `metadata.user_id` session 的客户端用来标会话的请求头,按优先级排。认到的值当会话键
+ * (conversationId 由它派生,同 OpenAI 的 `prompt_cache_key`),否则每请求随机 id。
+ */
+const SESSION_HEADERS = ['x-session-affinity', 'x-session-id', 'session_id'] as const;
+
+function sessionHeader(headers: FastifyRequest['headers']): string | undefined {
+  for (const name of SESSION_HEADERS) {
+    const value = headers[name];
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  return undefined;
+}
+
 // ============================================================================
 // GET /claude/v1/models
 // ============================================================================
@@ -105,12 +119,14 @@ export function createPostMessages(deps: PostMessagesDeps) {
 
     log.info({ msg: 'POST /claude/v1/messages', model: payload.model, ...requestMeta });
 
-    // 客户端有没有标出会话(请求日志 has_session):Claude Code 的 session 在 metadata.user_id 里。
+    // 会话键:metadata.user_id 里的 session 优先(converter 自己读),没有时才认请求头。
     const metadataSession =
       typeof payload.metadata?.user_id === 'string'
         ? extractSessionId(payload.metadata.user_id)
         : undefined;
-    noteRouting({ hasSession: metadataSession !== undefined });
+    const headerSession =
+      metadataSession === undefined ? sessionHeader(request.headers) : undefined;
+    noteRouting({ hasSession: metadataSession !== undefined || headerSession !== undefined });
 
     const provider = deps.kiroProvider;
 
@@ -143,6 +159,7 @@ export function createPostMessages(deps: PostMessagesDeps) {
         toolDescriptionMaxLen: deps.toolDescriptionMaxLen,
         toolTextRegistry: rescueRegistry,
         claudeCodeAgentId: typeof agentId === 'string' && agentId ? agentId : undefined,
+        session: headerSession !== undefined ? { key: headerSession } : undefined,
       });
     } catch (e) {
       if (e instanceof ConversionError) {
