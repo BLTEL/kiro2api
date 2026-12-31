@@ -149,6 +149,16 @@ async function buildApp(): Promise<FastifyInstance> {
     reply.raw.write(SSE_PREFIX);
     throw new Error(SENSITIVE);
   });
+  // 请求体已读完(或本来就没有)之后客户端断开,handler 随后遇到真实故障。
+  app.route({
+    method: ['GET', 'POST'],
+    url: '/plugin/fail-after-disconnect',
+    handler: async (request) => {
+      const socket = request.raw.socket;
+      if (!socket.destroyed) await new Promise((r) => socket.once('close', r));
+      throw new KiroHttpError(500, SENSITIVE, SENSITIVE);
+    },
+  });
   await app.ready();
   return app;
 }
@@ -356,9 +366,10 @@ describe('global error handler: an internal error that carries an HTTP status', 
   }
 });
 
-describe('global error handler: client disconnects before the body is complete', () => {
-  // Fastify 读请求体时拿到请求流的 ECONNRESET('aborted'),补上 statusCode 400 但没有
-  // FST_ERR_ 码。这是客户端造成的:不能因为「不是 Fastify 的错误」就记成 502 / error。
+describe('global error handler: the client disconnects', () => {
+  // 请求体传到一半时断开:Fastify 读请求体拿到请求流的 ECONNRESET('aborted'),补上
+  // statusCode 400 但没有 FST_ERR_ 码。这是客户端造成的,记 warn。
+  // 请求体已经读完(或本来就没有请求体)之后才断开:之后 handler 抛的是真实故障,记 error。
   let app: FastifyInstance | undefined;
 
   beforeEach(() => recordLogs());
@@ -368,18 +379,15 @@ describe('global error handler: client disconnects before the body is complete',
     app = undefined;
   });
 
-  it('logs warn, not error', async () => {
+  /** 发出 `raw`,等 `holdMs` 让服务端读完能读的部分,再断开;等到服务端记下日志为止。 */
+  async function sendThenDisconnect(raw: string, holdMs = 50): Promise<void> {
     app = await buildApp();
     await app.listen({ host: '127.0.0.1', port: 0 });
     const { port } = app.server.address() as net.AddressInfo;
     await new Promise<void>((resolve, reject) => {
       const socket = net.connect(port, '127.0.0.1', () => {
-        socket.write(
-          'POST /claude/v1/messages HTTP/1.1\r\nHost: localhost\r\n' +
-            `x-api-key: ${API_KEY}\r\ncontent-type: application/json\r\n` +
-            'content-length: 1000\r\n\r\n{"model":',
-        );
-        setTimeout(() => socket.destroy(), 50);
+        socket.write(raw);
+        setTimeout(() => socket.destroy(), holdMs);
       });
       socket.on('error', reject);
       socket.on('close', () => resolve());
@@ -387,9 +395,48 @@ describe('global error handler: client disconnects before the body is complete',
     for (let i = 0; i < 50 && logs.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
+  }
+
+  const request = (method: string, url: string, extra: string, body = '') =>
+    `${method} ${url} HTTP/1.1\r\nHost: localhost\r\nx-api-key: ${API_KEY}\r\n${extra}\r\n${body}`;
+
+  it('mid-body: logs warn, not error', async () => {
+    await sendThenDisconnect(
+      request(
+        'POST',
+        '/claude/v1/messages',
+        'content-type: application/json\r\ncontent-length: 1000\r\n',
+        '{"model":',
+      ),
+    );
     expect(levels('error')).toHaveLength(0);
     expect(levels('warn').map((l) => l.obj.error_code)).toEqual(['ECONNRESET']);
   });
+
+  for (const [name, raw] of [
+    ['GET, no body', request('GET', '/plugin/fail-after-disconnect', '')],
+    [
+      'POST with content-length: 0',
+      request('POST', '/plugin/fail-after-disconnect', 'content-length: 0\r\n'),
+    ],
+    [
+      'POST whose body was fully read',
+      request(
+        'POST',
+        '/plugin/fail-after-disconnect',
+        'content-type: application/json\r\ncontent-length: 2\r\n',
+        '{}',
+      ),
+    ],
+  ] as const) {
+    it(`${name}, then the handler fails: a real failure, logged as error`, async () => {
+      await sendThenDisconnect(raw);
+      expect(levels('warn')).toHaveLength(0);
+      const errors = levels('error');
+      expect(errors).toHaveLength(1);
+      expect(errors[0].obj.err).toBeInstanceOf(KiroHttpError);
+    });
+  }
 });
 
 describe('static guard: index.ts installs the handler before any route scope', () => {

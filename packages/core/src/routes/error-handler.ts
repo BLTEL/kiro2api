@@ -13,8 +13,13 @@
  *   其余一律 502 `api_error`。别的异常带的 `.status` / `.statusCode` 不可信:`KiroHttpError`、
  *   axios 错误带的是**上游**的状态码,照它分会把上游 401/403 回成 400、还只记 warn。
  *   例外:客户端在请求体传完之前断开时,Fastify 交来的是请求流的 `ECONNRESET`(它补了
- *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,判据是请求流没正常读完
- *   (`readableAborted`),按 400 处理、记 warn;响应也已经送不到了。
+ *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,判据是 HTTP 报文没收完
+ *   (`request.raw.complete === false`),按 400 处理、记 warn;响应也已经送不到了。不能用
+ *   `readableAborted`:没有请求体的请求(GET、`content-length: 0`)从不消费请求流,客户端
+ *   断开后它也是 true,handler 随后抛的真实故障就被错记成 400 + warn。报文收完后再断开,
+ *   `complete` 仍是 true,照常按故障处理。比较的是 `=== false` 而非取反:Node 的
+ *   IncomingMessage 一开始就是 false,而 `app.inject()` 的请求对象没有这个字段(undefined),
+ *   那里也不存在断连。
  *   文案全是固定的中性句子,绝不拼 `err.message`。
  * - 选 502 不选 500:落到这里的异常可能来自上游调用,也可能是网关自己的 bug,这里分不清。
  *   AGENTS.md「错误流转」把上游 500/501/502/505+ 与 401/403 一律压成 502;模型路由对非
@@ -68,7 +73,7 @@ function classify(error: FastifyError, request: FastifyRequest): ErrorOutcome {
       return { status: 400, type: 'invalid_request_error', message };
     }
   }
-  if (request.raw.readableAborted) {
+  if (request.raw.complete === false) {
     return { status: 400, type: 'invalid_request_error', message: 'Invalid request.' };
   }
   return { status: 502, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
