@@ -647,6 +647,77 @@ describe('哈希签名', () => {
   });
 });
 
+describe('只有计费头的 system 块上的 cache_control:照常校验和计数,落在前面最近的位置', () => {
+  const billing = (cache?: Json) => text('x-anthropic-billing-header: cch=1;', cache);
+  const body = (system: Json[], extra: Json = {}) => ({
+    model: MODEL,
+    max_tokens: 64,
+    system,
+    messages: threeTurns(),
+    ...extra,
+  });
+  const longTool = { ...readTool, description: LONG };
+  const sysMarkers = (n: number, ttl?: '5m' | '1h') =>
+    Array.from({ length: n }, (_, i) => text(`${LONG} ${i}`, marker(ttl)));
+
+  it.each<[string, unknown, string]>([
+    [
+      'ttl 不认识',
+      body([text(LONG), billing({ type: 'ephemeral', ttl: '2h' })]),
+      'invalid_cache_control',
+    ],
+    ['type 不对', body([text(LONG), billing({ type: 'persistent' })]), 'invalid_cache_control'],
+    [
+      '占名额:4 个 system 标记 + 计费头标记',
+      body([...sysMarkers(4), billing(marker())]),
+      'too_many_breakpoints',
+    ],
+    [
+      '参与顺序校验:前面 5m、计费头 1h',
+      body([text(LONG, marker('5m')), billing(marker('1h'))]),
+      'ttl_order',
+    ],
+  ])('%s', (_name, request, reason) => {
+    expect(buildCacheSimProfile(request)).toEqual({ kind: 'skip', reason });
+  });
+
+  it('落在它前面最近的位置上', () => {
+    const profile = profileOf(body([text(LONG), billing(marker('1h'))]));
+    expect(profile.breakpoints).toEqual([{ position: 0, ttl: '1h' }]);
+  });
+
+  it('system 只有这一块时落在最后一个工具上', () => {
+    const profile = profileOf(body([billing(marker())], { tools: [longTool] }));
+    expect(profile.positions[0]?.kind).toBe('tool');
+    expect(profile.breakpoints).toEqual([{ position: 0, ttl: '5m' }]);
+  });
+
+  it('前面没有位置(没有 tools,system 只有这一块):只校验和计数,不写入', () => {
+    expect(profileOf(body([billing(marker())])).breakpoints).toEqual([]);
+    expect(buildCacheSimProfile(body([billing({ type: 'ephemeral', ttl: '2h' })]))).toEqual({
+      kind: 'skip',
+      reason: 'invalid_cache_control',
+    });
+    const fourMore = body([billing(marker('1h'))], {
+      messages: [
+        { role: 'user', content: [text(LONG, marker('1h'))] },
+        { role: 'assistant', content: [text('a', marker('1h')), text('b', marker('1h'))] },
+        { role: 'user', content: [text('c', marker('1h'))] },
+      ],
+    });
+    expect(buildCacheSimProfile(fourMore)).toEqual({
+      kind: 'skip',
+      reason: 'too_many_breakpoints',
+    });
+  });
+
+  it('不改变哈希链:带不带标记,位置和哈希都一样', () => {
+    const plain = profileOf(body([text(LONG), billing()]));
+    const marked = profileOf(body([text(LONG), billing(marker('1h'))]));
+    expect(hashes(marked)).toEqual(hashes(plain));
+  });
+});
+
 describe('token 累计', () => {
   it('每个位置的累计 = 前缀之和,总量 = 最后一个位置的累计;上下文位置不计 token', () => {
     const profile = profileOf({
