@@ -986,6 +986,48 @@ describe('AccountPool content placement (clients without a session id)', () => {
     expect(two.poolPick).toBe('new');
   });
 
+  it('a content pick does not bind: a session placed by a shared opener does not wait on its hold', async () => {
+    // Sessions with their own ids that open with the same message (scripted jobs) all land on
+    // the account caching that opener. Binding them there would make every one of them wait
+    // whenever that account is throttled, with the other account idle.
+    const { pool } = makePool(['a', 'b'], { poolThrottleWaitMs: 1_000 });
+    const executor = executorFor(pool);
+    const opener = (id: string) => kiroTurn(id, [], 'run the nightly job');
+    const one = await serve(executor, opener('sess_job1'));
+    const two = await serve(executor, opener('sess_job2'));
+    expect(two.accountId).toBe(one.accountId);
+    expect(two.poolPick).toBe('content');
+
+    pool.reportOutcome(one.accountId, { kind: 'rate_limited', retryAfterSeconds: 30 });
+    const started = Date.now();
+    const next = await serve(
+      executor,
+      kiroTurn('sess_job2', [], 'a different follow-up with its own prefix'),
+    );
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(next.accountId).not.toBe(one.accountId);
+    expect(next.poolPick).toBe('new');
+  });
+
+  it('a conversation moved by content keeps no home: its next turn is placed again', async () => {
+    const { pool } = makePool(['a', 'b'], { poolMaxInflight: 1 });
+    const executor = executorFor(pool);
+    const { first, second } = twoTurns('claude-opus-5.5', ['sess_m', 'sess_m']);
+    // The conversation's home is one account; the other also caches its first message (sent
+    // under another id while the home was full).
+    const home = await serve(executor, first, true);
+    const warm = await serve(executor, kiroTurn('sess_warm', [], 'hi there'));
+    home.poolLease?.release();
+    expect(warm.accountId).not.toBe(home.accountId);
+    pool.reportOutcome(home.accountId, { kind: 'quota_exhausted' });
+    const moved = await serve(executor, second);
+    expect(moved.accountId).toBe(warm.accountId);
+    expect(moved.poolPick).toBe('moved');
+    const after = await serve(executor, second);
+    expect(after.accountId).toBe(warm.accountId);
+    expect(after.poolPick).toBe('content');
+  });
+
   it('GPT placement ignores content: its cache is per conversationId', async () => {
     const gpt = 'gpt-5.6-sol';
     const { first, second } = twoTurns(gpt, ['gpt-conv', 'gpt-conv']);

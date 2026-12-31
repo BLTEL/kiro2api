@@ -29,8 +29,11 @@
  *    prefix of its prompt (`promptShape`, beyond the tool list), if that account has
  *    room and no hold — a full or held one is not waited for. This keeps a client that
  *    sends no session id, and so gets a random conversationId every turn, on the
- *    account that has its prompt cached. GPT is never placed this way (its cache is
- *    per conversationId).
+ *    account that has its prompt cached. Such a pick does not bind the conversation:
+ *    sessions that only share an opening message would otherwise all stick to one
+ *    account and all wait whenever it is throttled. While the cache lives, the next
+ *    turn finds the same account again by content. GPT is never placed this way (its
+ *    cache is per conversationId).
  * 4. Otherwise to an account with no hold, fewest requests in flight, ties broken by
  *    least recently picked. If every account is on hold it takes the one that frees
  *    up first and waits.
@@ -377,6 +380,12 @@ interface Picked {
   slot: Slot;
   /** Which selection rule chose the account; meanings at `PoolPick`. */
   how: PoolPick;
+  /**
+   * What happens to the conversation's account binding: `pin` binds it to this account,
+   * `keep` leaves it as it is (spill, retry on the same account, content pick without a home),
+   * `drop` removes it (moved by content: the conversation has no account until a load pick).
+   */
+  bind: 'pin' | 'keep' | 'drop';
 }
 
 export class AccountPool implements TokenSource {
@@ -440,7 +449,7 @@ export class AccountPool implements TokenSource {
         if (lastError) throw lastError;
         throw this.#noAccountError(skip, opts.model);
       }
-      const { slot, how } = picked;
+      const { slot, how, bind } = picked;
       // On hold (throttled): wait here, on this account, before anything goes
       // downstream — unless the wait would run past the request's budget.
       const wait = holdUntil(slot, opts.model) - Date.now();
@@ -466,8 +475,9 @@ export class AccountPool implements TokenSource {
       try {
         const ctx = await slot.manager.acquireContext();
         slot.lastPickedAt = Date.now();
-        if (opts.affinityKey && how !== 'spilled')
+        if (opts.affinityKey && bind === 'pin')
           this.#setAffinity(opts.affinityKey, slot.account.id);
+        if (opts.affinityKey && bind === 'drop') this.#affinity.delete(opts.affinityKey);
         const reqCtx = getRequestContext();
         if (reqCtx) {
           // A retry that lands on the account the request already has (throttle retry,
@@ -1092,7 +1102,7 @@ export class AccountPool implements TokenSource {
 
     // A throttle retry stays on the account it already used.
     const stay = opts.stayOn ? this.#slots.get(opts.stayOn) : undefined;
-    if (ok(stay)) return { slot: stay, how: 'sticky' };
+    if (ok(stay)) return { slot: stay, how: 'sticky', bind: 'keep' };
 
     // A known conversation stays home, even while home is on a throttle hold —
     // unless home already carries `poolMaxInflight` requests and another account
@@ -1112,10 +1122,10 @@ export class AccountPool implements TokenSource {
             spill.inflight < home.inflight &&
             holdUntil(spill, model) <= now
           ) {
-            return { slot: spill, how: 'spilled' };
+            return { slot: spill, how: 'spilled', bind: 'keep' };
           }
         }
-        return { slot: home, how: 'sticky' };
+        return { slot: home, how: 'sticky', bind: 'pin' };
       }
       moved = home !== undefined;
     }
@@ -1127,16 +1137,20 @@ export class AccountPool implements TokenSource {
     // A new subagent starts on its root conversation's account when that has room.
     if (!moved && opts.rootKey && opts.rootKey !== opts.affinityKey) {
       const root = this.#home(opts.rootKey, now);
-      if (free(root)) return { slot: root, how: 'root' };
+      if (free(root)) return { slot: root, how: 'root', bind: 'pin' };
     }
 
     // No account yet: the one whose upstream cache holds the most of this prompt. A full or
-    // held one is passed over rather than waited for.
+    // held one is passed over rather than waited for, and the conversation is not bound to it.
     const cached = opts.promptShape && this.#mostCached(opts.promptShape, free);
-    if (cached) return { slot: cached, how: moved ? 'moved' : 'content' };
+    if (cached) {
+      return moved
+        ? { slot: cached, how: 'moved', bind: 'drop' }
+        : { slot: cached, how: 'content', bind: 'keep' };
+    }
 
     const best = this.#leastLoaded(ok, model, now);
-    return best ? { slot: best, how: moved ? 'moved' : 'new' } : undefined;
+    return best ? { slot: best, how: moved ? 'moved' : 'new', bind: 'pin' } : undefined;
   }
 
   /**

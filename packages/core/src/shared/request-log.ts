@@ -40,11 +40,13 @@ export interface RequestLogUsage {
  * - `spilled`: the own account already had `poolMaxInflight` in flight, this one request went to
  *   a quieter account and the conversation keeps its account;
  * - `moved`: the own account left rotation (disabled, cooling, excluded after a fault, model not
- *   offered); the conversation is re-pinned, the new account chosen as for `content` / `new`;
+ *   offered); the new account is chosen as for `content` / `new`. Chosen by load, the
+ *   conversation is bound to it; chosen by content, the old binding is dropped and none is made;
  * - `root`: a new subagent conversation, started on its root conversation's account;
  * - `content`: a conversation without an account yet, sent to the account whose upstream cache
  *   holds the longest prefix of this prompt (beyond the tool list), among accounts with room and
- *   no hold;
+ *   no hold. The conversation is not bound to it: the next turn finds it again by content while
+ *   the cache lives, and is placed by load once the cache is cold;
  * - `new`: a conversation without an account and no such cache hit: least loaded account.
  */
 export type PoolPick = 'sticky' | 'spilled' | 'moved' | 'root' | 'content' | 'new';
