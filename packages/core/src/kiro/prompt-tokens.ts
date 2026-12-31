@@ -124,7 +124,7 @@ function contentTokens(text: string): number {
 }
 
 /** Python `json.dumps(value, ensure_ascii=False[, sort_keys=True])`: the upstream's renderer. */
-function pythonJson(value: unknown, sortKeys: boolean): string {
+export function pythonJson(value: unknown, sortKeys: boolean): string {
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'NaN';

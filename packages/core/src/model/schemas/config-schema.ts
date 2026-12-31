@@ -42,6 +42,18 @@ export const DEFAULT_GPT_CONTEXT_WINDOW = 922_000;
  */
 export const DEFAULT_REQUEST_BODY_LIMIT_MB = 50;
 
+/**
+ * 下游模拟缓存的两个默认值(`claude/cache-sim/meter.ts`)。放在这里而不是 meter.ts:
+ * `model/` 在依赖方向上位于 `claude/` 之前,schema 不能反向 import 它(同
+ * `DEFAULT_GPT_CONTEXT_WINDOW` 的处理)。
+ *
+ * floor 3600:客户端声明 5 分钟的条目也按 1 小时有效,下游在 5 分钟外继续命中。
+ */
+export const DEFAULT_CACHE_SIM_TTL_FLOOR_S = 3600;
+export const DEFAULT_CACHE_SIM_MAX_ENTRIES = 100_000;
+/** `fixed_ratio` 模式下算作缓存读的那一份(参考实现的实际比例)。 */
+export const DEFAULT_CACHE_SIM_READ_RATIO = 0.8;
+
 // ============================================================================
 // Field-level parsers
 // ============================================================================
@@ -111,9 +123,38 @@ function intField(
     });
 }
 
-// There is no numberField helper: core has no floating-point env var. Plugin
-// flags that need one are read directly by the plugin via ctx.env. If a future
-// core env addition needs floating-point parsing, reintroduce the helper.
+/**
+ * Floating-point field with a range check. Unlike {@link intField} it accepts `"0.8"` and `"1"`
+ * alike; the range is inclusive on both ends.
+ */
+function numberField(
+  name: string,
+  defaultValue: number,
+  range: { min: number; max: number },
+): z.ZodEffects<z.ZodOptional<z.ZodString>, number, unknown> {
+  return z
+    .string()
+    .optional()
+    .transform((raw, ctx): number => {
+      if (raw == null || raw === '') return defaultValue;
+      const n = Number(raw.trim());
+      if (!Number.isFinite(n)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${name} must be a number, got: ${raw}`,
+        });
+        return z.NEVER;
+      }
+      if (n < range.min || n > range.max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `${name} out of range (${range.min}-${range.max}): ${n}`,
+        });
+        return z.NEVER;
+      }
+      return n;
+    });
+}
 
 /**
  * Boolean field accepting `1/true/yes/on` and `0/false/no/off` (case-
@@ -216,6 +257,39 @@ export const envSchema = z.object({
   // Client keys besides KIRO2CLAUDE_API_KEY (pool mode with an admin key only): JSON file,
   // default client-keys.json next to the accounts file.
   KIRO2CLAUDE_CLIENT_KEYS_FILE: optionalString(),
+  // 下游模拟缓存(claude/cache-sim):让下游在 usage 里看到缓存读写,只作用于 Claude
+  // Messages 两个端点。改的是下游账单,默认 off;off 时 wire 上的字节与没有这个功能时
+  // 完全一样。`prefix` = 按客户端请求里的 `cache_control` 真的算(有账本、分域、会过期);
+  // `fixed_ratio` = 不看 cache_control、不用账本,按固定比例合成。
+  // 见 Config.cacheSimMode 与踩坑「下游模拟缓存」。
+  KIRO2CLAUDE_CACHE_SIM_MODE: enumField(
+    'KIRO2CLAUDE_CACHE_SIM_MODE',
+    ['off', 'prefix', 'fixed_ratio'] as const,
+    'off',
+  ),
+  // `fixed_ratio` 模式下「input 之外的部分」算作缓存读的比例,其余算缓存写。只对
+  // fixed_ratio 生效,prefix 不看它。
+  KIRO2CLAUDE_CACHE_SIM_READ_RATIO: numberField(
+    'KIRO2CLAUDE_CACHE_SIM_READ_RATIO',
+    DEFAULT_CACHE_SIM_READ_RATIO,
+    { min: 0, max: 1 },
+  ),
+  // 缓存条目有效期的下限(秒):实际有效期 = max(客户端声明的 TTL, 本值)。默认 3600,
+  // 即客户端声明 5 分钟的也按 1 小时算;0 = 完全按客户端声明。
+  KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S: intField(
+    'KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S',
+    DEFAULT_CACHE_SIM_TTL_FLOOR_S,
+    { min: 0, max: 3600 },
+  ),
+  // 模拟缓存账本文件,默认是 accounts 文件同目录的 `cache-sim.json`。只存哈希、token 数
+  // 和过期时间,不存请求内容。
+  KIRO2CLAUDE_CACHE_SIM_FILE: optionalString(),
+  // 账本条目数上限,超出时按最后命中时间淘汰。
+  KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES: intField(
+    'KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES',
+    DEFAULT_CACHE_SIM_MAX_ENTRIES,
+    { min: 1, max: 10_000_000 },
+  ),
   KIRO2CLAUDE_REQUEST_LOG_DAYS: intField('KIRO2CLAUDE_REQUEST_LOG_DAYS', 30, { min: 0, max: 3650 }),
   // 号池调度(见 pool/account-pool.ts 头注释):限速等、不换号;只有额度 / 凭据问题才换号。
   // 单账号在途上限:只影响新会话 / 新 subagent 的落点;0 = 不限。
@@ -329,6 +403,11 @@ export function envToConfig(env: ParsedEnv): Config {
     accountsFile: env.KIRO2CLAUDE_ACCOUNTS_FILE,
     requestLogFile: env.KIRO2CLAUDE_REQUEST_LOG_FILE,
     clientKeysFile: env.KIRO2CLAUDE_CLIENT_KEYS_FILE,
+    cacheSimMode: env.KIRO2CLAUDE_CACHE_SIM_MODE,
+    cacheSimReadRatio: env.KIRO2CLAUDE_CACHE_SIM_READ_RATIO,
+    cacheSimTtlFloorS: env.KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S,
+    cacheSimFile: env.KIRO2CLAUDE_CACHE_SIM_FILE,
+    cacheSimMaxEntries: env.KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES,
     requestLogDays: env.KIRO2CLAUDE_REQUEST_LOG_DAYS,
     poolMaxInflight: env.KIRO2CLAUDE_POOL_MAX_INFLIGHT,
     poolThrottleWaitMs: env.KIRO2CLAUDE_POOL_THROTTLE_WAIT_MS,

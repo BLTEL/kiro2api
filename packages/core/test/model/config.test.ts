@@ -48,6 +48,57 @@ describe('loadConfigFromEnv', () => {
     expect(loadConfigFromEnv().clientKeysFile).toBe('/data/keys.json');
   });
 
+  describe('模拟缓存(KIRO2CLAUDE_CACHE_SIM_*)', () => {
+    beforeEach(() => {
+      process.env.KIRO2CLAUDE_API_KEY = 'sk-test';
+    });
+
+    it('默认关闭,比例默认 0.8', () => {
+      const config = loadConfigFromEnv();
+      expect(config.cacheSimMode).toBe('off');
+      expect(config.cacheSimReadRatio).toBe(0.8);
+      expect(config.cacheSimTtlFloorS).toBe(3600);
+      expect(config.cacheSimMaxEntries).toBe(100_000);
+      expect(config.cacheSimFile).toBeUndefined();
+    });
+
+    it('认 prefix 和 fixed_ratio 两种模式', () => {
+      process.env.KIRO2CLAUDE_CACHE_SIM_MODE = 'prefix';
+      expect(loadConfigFromEnv().cacheSimMode).toBe('prefix');
+      process.env.KIRO2CLAUDE_CACHE_SIM_MODE = 'fixed_ratio';
+      expect(loadConfigFromEnv().cacheSimMode).toBe('fixed_ratio');
+    });
+
+    it('不认识的模式启动报错', () => {
+      process.env.KIRO2CLAUDE_CACHE_SIM_MODE = 'on';
+      expect(() => loadConfigFromEnv()).toThrow(/KIRO2CLAUDE_CACHE_SIM_MODE must be/);
+    });
+
+    it('比例认小数,越界报错', () => {
+      process.env.KIRO2CLAUDE_CACHE_SIM_READ_RATIO = '0.95';
+      expect(loadConfigFromEnv().cacheSimReadRatio).toBe(0.95);
+      for (const ratio of ['0', '1']) {
+        process.env.KIRO2CLAUDE_CACHE_SIM_READ_RATIO = ratio;
+        expect(loadConfigFromEnv().cacheSimReadRatio).toBe(Number(ratio));
+      }
+      for (const bad of ['-0.1', '1.01', '2']) {
+        process.env.KIRO2CLAUDE_CACHE_SIM_READ_RATIO = bad;
+        expect(() => loadConfigFromEnv(), bad).toThrow(
+          /KIRO2CLAUDE_CACHE_SIM_READ_RATIO out of range/,
+        );
+      }
+      process.env.KIRO2CLAUDE_CACHE_SIM_READ_RATIO = 'abc';
+      expect(() => loadConfigFromEnv()).toThrow(
+        /KIRO2CLAUDE_CACHE_SIM_READ_RATIO must be a number/,
+      );
+    });
+
+    it('有效期下限越界报错', () => {
+      process.env.KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S = '3601';
+      expect(() => loadConfigFromEnv()).toThrow(/KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S out of range/);
+    });
+  });
+
   it('parses KIRO2CLAUDE_PORT as integer', () => {
     process.env.KIRO2CLAUDE_API_KEY = 'sk-test';
     process.env.KIRO2CLAUDE_PORT = '3000';

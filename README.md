@@ -98,6 +98,40 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 - Key 存在 accounts 文件同目录的 `client-keys.json`（用 `KIRO2CLAUDE_CLIENT_KEYS_FILE` 改位置），只存 SHA-256 摘要，不存明文，权限 600。请求日志里记下每个请求用的是哪个 Key。
 - `KIRO2CLAUDE_API_KEY` 不在这个文件里，照旧可用，没有上限。没有这个文件时，行为和以前一样。
 
+## 下游模拟缓存
+
+默认关闭（`KIRO2CLAUDE_CACHE_SIM_MODE=off`）。打开后，网关在回给下游的 usage 里报出缓存读写 —— 给接计费中转的客户端用。两种模式：
+
+| | `prefix` | `fixed_ratio` |
+|---|---|---|
+| 依据 | 客户端请求里的 `cache_control` 断点 | 只看 prompt 总量，不看请求内容 |
+| 账本 | 有：按客户端 Key 分域、会过期、命中续期 | 无，不读不写账本文件 |
+| 首轮 | 只写不读（和 Anthropic 一样） | 就报命中，每轮同一比例 |
+| `input_tokens` | 本轮新输入，至少 1 | 恒为 2（总量不足 2 时取总量） |
+| 缓存写的 TTL | 按断点声明分 5m / 1h | 全归 5m，1h 恒为 0 |
+| 和上游真实缓存的关系 | 客户端声明什么就算什么 | **没有关系，是按比例合成的** |
+
+两种模式共同的部分：
+
+- 只作用于 Claude Messages 两个端点（`/claude/v1/messages`、`/api/claude/v1/messages`）。OpenAI 端点和 GPT 模型不接：OpenAI 请求没有 `cache_control`。
+- 总量仍是网关自己记的 prompt，模拟只决定三个字段之间的比例，所以 `input + cache_creation + cache_read` 和不开模拟时一样。
+- 开着时 usage 里多一个 Anthropic 形状的 `cache_creation`，分 `ephemeral_5m_input_tokens` 和 `ephemeral_1h_input_tokens` 两档。
+- 插件覆写仍然优先于模拟值。
+- **和网关自己对上游真实缓存的精确记账是两套东西，互不读写。** 精确数照旧进请求日志、照旧用来算成本；请求日志新增的 `billed_input` / `billed_cache_write` / `billed_cache_read` / `billed_output` 四列记 wire 上实际发出的值（模式为 off 时也记），两者相减就是毛利。`cache_sim` 列记这一行用的是哪种模式。
+- 回滚：设回 `off` 重启，wire 上的字节和没有这个功能时完全一样。
+
+`prefix` 独有：
+
+- 条目有效期 = max(客户端声明的 TTL, `KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S`)，命中时续期。默认下限 3600 秒，所以客户端声明 5 分钟的条目也按 1 小时算。
+- 只有完整成功的请求才写进账本：失败、断连、空流都不写。
+- 账本存在 accounts 文件同目录的 `cache-sim.json`，只存哈希、token 数和过期时间，不存请求内容，权限 600。
+- 下游报命中、上游其实已经冷掉的偏差是已知的：上游缓存只活约 5 分钟。
+
+`fixed_ratio` 独有：
+
+- `input_tokens` 恒为 2，其余按 `KIRO2CLAUDE_CACHE_SIM_READ_RATIO`（默认 0.8）分成缓存读和缓存写，读向下取整、余数归写。
+- **报的数和上游真实缓存无关**，是按比例合成出来的。不要拿它判断缓存命中率，也不要拿它算成本 —— 毛利只能看请求日志里的精确数对 credits。
+
 ## 思考（thinking）怎么控制
 
 思考在 Kiro 里是请求参数，不是单独的模型，所以模型列表里没有 `-thinking` 版本。规则很简单：
@@ -132,6 +166,11 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 | `KIRO2CLAUDE_REQUEST_LOG_DAYS` | 请求日志保留天数，默认 30，设为 0 关闭 |
 | `KIRO2CLAUDE_REQUEST_LOG_FILE` | 请求日志文件，默认是 accounts 文件同目录的 `requests.db` |
 | `KIRO2CLAUDE_CLIENT_KEYS_FILE` | 客户端 Key 文件，默认是 accounts 文件同目录的 `client-keys.json`，见「多个客户端 Key」 |
+| `KIRO2CLAUDE_CACHE_SIM_MODE` | 下游模拟缓存，`off`（默认）/ `prefix` / `fixed_ratio`，见「下游模拟缓存」 |
+| `KIRO2CLAUDE_CACHE_SIM_READ_RATIO` | `fixed_ratio` 下算作缓存读的比例，默认 0.8，范围 0–1 |
+| `KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S` | `prefix` 下条目有效期下限（秒），默认 3600，范围 0–3600，0 = 按客户端声明 |
+| `KIRO2CLAUDE_CACHE_SIM_FILE` | `prefix` 的账本文件，默认是 accounts 文件同目录的 `cache-sim.json` |
+| `KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES` | `prefix` 的账本条目上限，默认 100000，超出按最后命中时间淘汰 |
 | `KIRO2CLAUDE_HOST` / `KIRO2CLAUDE_PORT` | 监听地址和端口，默认 `127.0.0.1:8080`，容器里要设成 `0.0.0.0` |
 | `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` | 请求体上限（MB），默认 50，范围 1–200，超出回 413 |
 

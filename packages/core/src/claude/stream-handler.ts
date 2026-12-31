@@ -52,6 +52,7 @@ import type { HookBus } from '../plugin-host/index.js';
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteRequestError } from '../shared/request-log.js';
+import { commitRequestCacheSim } from './cache-sim/meter.js';
 import type { MessageHandlerResult } from './empty-capture.js';
 import { mapProviderError } from './error-mapper.js';
 import {
@@ -652,6 +653,12 @@ export async function handleStreamRequest(
       if (!safeWrite(reply.raw, sseEventToString(event))) break;
     }
   }
+
+  // 下游模拟缓存:只有完整成功才写入账本和续期。这里是流式唯一的成功收尾
+  //(上游错误帧、空流、以及 `aborted` 的断连都在上面返回了),且客户端仍在。
+  // 断连不提交:客户端没拿到这次回答,Anthropic 的缓存也不会因此存着。
+  // 提交幂等,关闭时(默认)这行什么都不做。见 claude/cache-sim/meter.ts。
+  if (!aborted.value) commitRequestCacheSim();
 
   // stop_reason 在 logFields 里是终结段生成**之前**的快照;generateFinalEvents 可能把它
   // 收窄成 max_tokens(截断 tool_use / 无尾帧 EOF),日志必须记 wire 上真正发出的那个。

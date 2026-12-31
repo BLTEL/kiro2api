@@ -328,6 +328,33 @@ KAS 形态:assistant 侧 `{content, toolUses:[{toolUseId,name,input}], reasoning
 
 复核:无推理的轮次 `输出 − 可见输出` 应恰为 2;同一会话的连续轮次,本轮的读应等于上一轮的 prompt 减 3 左右。验证 prompt 计数最可靠的办法是原样重发一次:重发读到全部缓存,`prompt = (输出价 × T + (写价 − 读价) × 3 − credits) / (输出价 − 读价)` 与模型是否又推理了无关。按未缓存价收的请求(会话第一轮)更直接:`prompt = (输出价 × T − credits) / (输出价 − 未缓存价)`,线上 14 条这样的请求与网关计数差在 ±2.6 以内。prompt 每少数 1 个 token,解出的读会多约 6.3 个(输出多算 1 个、它的价是写价的 6.7 倍),所以「读比上一轮 prompt 还多几十」通常是 prompt 少数了几个 token,而不是上游多缓存了什么。框架常数是 kiro-cli 当前身份下测的,Kiro 换系统提示会让所有轮次整体偏移同一个数。
 
+### 下游模拟缓存
+
+`KIRO2CLAUDE_CACHE_SIM_MODE`,取值 `off`(默认)/ `prefix` / `fixed_ratio`。打开后,回给下游的 usage 里的缓存字段不再是网关对上游真实缓存的记账 —— 给接计费中转的客户端用。断点解析与前缀哈希链在 `claude/cache-sim/protocol.ts` + `profile.ts`(纯函数),账本、冻结、提交、落盘、固定比例在 `claude/cache-sim/meter.ts`。
+
+**两种模式的分工**:
+
+- `prefix`:按**客户端自己声明的 `cache_control`** 真的算。有账本(按客户端 Key 分域、会过期、命中续期),首轮只写、次轮才读,`input_tokens` 是本轮新输入(至少 1),缓存写按断点声明的 TTL 分 5m / 1h。
+- `fixed_ratio`:**完全不看 `cache_control`,不用账本、不读写账本文件、不算前缀哈希**。`input_tokens` 恒为 2(总量不足 2 时取总量,不凭空造缓存),其余按 `KIRO2CLAUDE_CACHE_SIM_READ_RATIO`(默认 0.8)分成读和写,读向下取整、余数归写。**写入全归 `ephemeral_5m`,1h 恒为 0** —— 下游对 1h 写入按更高价收,而这是合成的数、网关并不真的兑现 1h 的寿命,报 1h 就是多收钱。★ 它报的数**和上游真实缓存无关**:别拿它看命中率、别拿它算成本,毛利只能看请求日志里的精确数对 credits。守卫 `test/claude/cache-sim/fixed-ratio.test.ts`。
+
+**两种模式共同的红线**:
+
+- **和上一节的精确记账是两套东西,互不读写**。精确数照旧进请求日志、照旧用来算成本;模拟数只上 wire、只给下游计费。请求日志的 `billed_input` / `billed_cache_write` / `billed_cache_read` / `billed_output` 记 wire 上实际发出的值(**模式为 `off` 时也记**),与原有四列相减就是毛利;`cache_sim` 列记本行用的是哪种模式,或 `prefix` 下这个请求为什么不模拟。
+- **只接 Claude Messages 两个端点**(`/claude/v1/messages`、`/api/claude/v1/messages`)。两个端点共用同一个账本。OpenAI 端点不接:那边的请求没有 `cache_control`,GPT 的缓存按 conversationId 算。`profile` 返回 `skip`(含非 Claude 模型、不合法的断点组合)时整个请求走原有逻辑,不回 400。
+- **`off` 时 wire 上的字节逐字节照旧**:不算 profile、不建账本、不读写文件,也不发 `cache_creation`。守卫 `test/claude/cache-sim-wire.test.ts` 第一组(把「未初始化」和「显式关闭」两次响应做逐字节比较,外加一条「开着时确实不一样」防止空转)。
+- **wire 上的优先级 = 插件覆写 > 模拟值 > 精确记账**。`KIRO2CLAUDE_DERIVED_OVERRIDE` 一开,模拟值就被整段盖掉,启动时为此打一行 warn。
+- **总量沿用网关自己的 prompt,模拟只决定比例**(两种模式同一口径)。收尾与非流式取 `localPromptSplit` 的三项之和,`message_start` 取 `estimatedPromptSplit`(都拿不到时整段算 input)。`prefix` 的取整:input 向上取整并夹在 `[1, 总量]`(本轮新输入永远不免费,Anthropic 也从不报 0),剩下的在「读 + 写」**内部**按比例分、余数落在快照本来就非零的那一项上。★ 不能拿 `profileTotal` 当读写的分母:那样余数会给一个全命中的请求凭空造出写入,而 `message_start` 与 `message_delta` 的总量不同、造出来的量也不同,于是两处对「哪个字段是 0」各说各话 —— Claude Code 会用 `message_start` 的值顶掉 `message_delta` 里的 0(见上一节),显示就错了。守卫 `cache-sim-wire.test.ts`「为 0 的字段位置一致」组 + `cache-sim/meter.test.ts` 的取整组。
+- **`cache_creation` 细分**:模拟开着时按 Anthropic 的形状发 `cache_creation: {ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`(`prefix` 按断点声明的 TTL 拆,`fixed_ratio` 全归 5m)。这个字段此前 wire 上**没有**,`off` 时照旧不发。
+
+**以下只对 `prefix` 生效**:
+
+- **有效期 = max(声明的 TTL, `KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S`)**(默认 3600,范围 0–3600),命中时续期。floor 默认 3600 意味着客户端声明 5 分钟的条目也按 1 小时有效,所以下游报的命中会比上游实际的多 —— 上游缓存只活约 5 分钟,这个偏差是有意的(毛利看 `billed_*` 对 credits)。
+- **冻结与提交**:`handlers.ts` 在解析之后、分发之前做一次**只读**查询(不续期),快照挂在 cache-sim 自己的 WeakMap 上(按请求上下文为键 —— `shared/` 在依赖方向上位于 `claude/` 之前,`RequestContext` 不能引用这边的类型)。空流重试不重算。**只有完整成功才提交**:流式在成功收尾且 `!aborted` 之后,非流式在 `reply.send` 之前;失败、断连、空流都不写,提交幂等。
+- **冻结读的是原始请求体**:schema transform 丢掉顶层 `cache_control`、`preprocessSystem` 只留 system 文本,断点只能从 `request.body` 读。
+- **代价**:冷算(分词缓存为空)在 1MB、72 轮工具调用的请求上实测 108ms,同步占住事件循环;热算 6ms(token 数按签名摘要 memo 在 `profile.ts`,同一会话的后续轮次绝大多数位置不用重数)。进程重启后第一个大请求会吃一次冷算。
+- **账本**:键 = `sha256(版本号, 作用域, 前缀哈希)`,只存哈希、token 数和过期时间。作用域按客户端 Key 分(`client-key:<id>`,系统 Key 是 `system`),版本号 `v1` 在键里 —— 改分域方式就换版本号,旧条目自动全部失效。超出 `KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES`(默认 100000)按最后命中时间淘汰。落盘原子写、权限 0600、每 60 秒加关停各一次,启动时丢掉已过期的条目;文件读不了就打 warn、改名留存、从空账本开始(**不让进程起不来**:坏账本只值几个冷请求,起不来就是全停)。
+- 最小可缓存阈值表从 `plugin-derived/src/derive.ts` 复制(core 不能 import 插件),守卫 `test/static/cache-sim-threshold-parity.test.ts`。
+
 ### 支持哪些模型 / 加模型要同改的地方
 
 `claude/models-catalog.ts` + `mapModel()`。

@@ -35,6 +35,23 @@ export interface RequestLogUsage {
 }
 
 /**
+ * What the four usage fields on the wire actually said, whatever produced them: the downstream
+ * cache simulation, a plugin override, or the gateway's own accounting. `RequestLogUsage` stays
+ * the gateway's own numbers, which is what the account was billed, so the difference between the
+ * two is the margin. Recorded with the simulation off as well, so the columns are comparable
+ * across the switch.
+ *
+ * Kept beside `usage` rather than inside it: the usage-finish hook writes `usage` and the wire
+ * payload is built after it, so one field would overwrite the other.
+ */
+export interface RequestLogBilled {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+/**
  * Why the pool put a request on its account (`AccountPool`):
  * - `sticky`: the conversation's own account (also while it is on a throttle hold);
  * - `spilled`: the own account already had `poolMaxInflight` in flight, this one request went to
@@ -79,7 +96,14 @@ export interface RequestLogDraft {
   hasSession?: boolean;
   /** Client key of the request (`ctx.clientKey`); unset for the system key. */
   clientKeyId?: string;
+  /**
+   * The downstream cache simulation's verdict for this request: `on`, or why it was not
+   * simulated (`claude/cache-sim/meter.ts`). Unset while the simulation is off.
+   */
+  cacheSim?: string;
   usage?: RequestLogUsage;
+  /** Usage as it went on the wire; see {@link RequestLogBilled}. */
+  billed?: RequestLogBilled;
   errorType?: string;
   errorMessage?: string;
   /** Internal cause (upstream error code / provider error); admin-only, never sent to clients. */
@@ -101,6 +125,8 @@ export type RequestLogPatch = Partial<
     | 'toolNames'
     | 'emptyAttempts'
     | 'usage'
+    | 'billed'
+    | 'cacheSim'
     | 'errorType'
     | 'errorMessage'
     | 'errorDetail'

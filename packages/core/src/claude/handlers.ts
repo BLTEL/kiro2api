@@ -18,6 +18,7 @@ import { auditRequest } from '../shared/request-audit.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteRequestLog, noteRouting } from '../shared/request-log.js';
 import { countAllTokens } from '../token.js';
+import { freezeRequestCacheSim, requestCacheSimReason } from './cache-sim/meter.js';
 import {
   ConversionError,
   type ConversionResult,
@@ -219,6 +220,14 @@ export function createPostMessages(deps: PostMessagesDeps) {
       payload.messages,
       payload.tools,
     );
+
+    // 下游模拟缓存:在解析之后、分发之前做一次只读查询,结果挂到请求上下文
+    //(claude/cache-sim/meter.ts)。读**原始**请求体:schema transform 丢掉了顶层
+    // cache_control、preprocessSystem 只留 system 文本,断点只能从原始体读。
+    // 冻结在循环之外,所以空流重试拿到的是同一份拆分;提交由两个 handler 在确认
+    // 完整成功之后调。关闭时(默认)这行什么都不做。
+    freezeRequestCacheSim(request.body, getRequestContext()?.clientKey?.id);
+    noteRequestLog({ cacheSim: requestCacheSimReason() });
 
     const extractThinking =
       deps.extractThinking && responseThinkingEnabled(payload.thinking, payload.model);

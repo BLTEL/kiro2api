@@ -13,9 +13,11 @@ import { fileURLToPath } from 'node:url';
 import {
   assertApiVersion,
   type PluginContext,
+  parseEnvBool,
   type UsageLimitsProvider,
 } from '@kiro2claude/plugin-api';
 import Fastify from 'fastify';
+import { closeCacheSim, initCacheSim } from './claude/cache-sim/meter.js';
 import { initGptContextWindow } from './claude/converter.js';
 import { ClientKeyStore } from './keys/client-key-store.js';
 import { clientKeyUsageHook } from './keys/client-key-usage.js';
@@ -368,6 +370,42 @@ async function main(): Promise<void> {
     if (n > 0) logger.info(`客户端 Key：${n} 个，文件 ${clientKeys.filePath}`);
   }
 
+  // 4.7. 下游模拟缓存(claude/cache-sim):按客户端请求里的 cache_control 模拟 Anthropic 的
+  // prompt cache 给下游计费看,只作用于 Claude Messages 两个端点。默认关,关闭时 wire 上的
+  // 字节与没有这个功能时完全一样。和网关自己的精确记账是两套东西、互不读写。
+  if (config.cacheSimMode !== 'off') {
+    const file =
+      config.cacheSimFile ??
+      path.join(
+        path.dirname(path.resolve(config.accountsFile ?? 'accounts.json')),
+        'cache-sim.json',
+      );
+    initCacheSim({
+      mode: config.cacheSimMode,
+      readRatio: config.cacheSimReadRatio,
+      ttlFloorS: config.cacheSimTtlFloorS,
+      maxEntries: config.cacheSimMaxEntries,
+      file,
+    });
+    if (config.cacheSimMode === 'fixed_ratio') {
+      // 合成值,与上游真实缓存无关 —— 毛利只能看请求日志里的精确数对 credits。
+      logger.info(
+        `下游模拟缓存：固定比例模式，缓存读占 ${config.cacheSimReadRatio}，不读写账本；报的数与上游真实缓存无关`,
+      );
+    } else {
+      logger.info(
+        `下游模拟缓存：按客户端 cache_control 模拟，账本 ${file}，条目有效期下限 ${config.cacheSimTtlFloorS} 秒`,
+      );
+    }
+    // wire 上的优先级是「插件覆写 > 模拟值 > 精确记账」,所以 derived 的覆写模式一开,
+    // 模拟值就被整段盖掉、这个开关形同虚设。两者都开多半是配错了,启动时说一声。
+    if (parseEnvBool(process.env.KIRO2CLAUDE_DERIVED_OVERRIDE)) {
+      logger.warn(
+        '下游模拟缓存与 KIRO2CLAUDE_DERIVED_OVERRIDE 同时开启：插件覆写优先，模拟值不会出现在 usage 上',
+      );
+    }
+  }
+
   // 5. 初始化 count_tokens 配置
   initCountTokensConfig({
     apiUrl: config.countTokensApiUrl,
@@ -636,6 +674,8 @@ async function main(): Promise<void> {
       logger.error(`关闭服务器失败: ${(e as Error).message}`);
     }
     clientKeys?.flush();
+    // 模拟缓存账本:关停时再落一次盘,否则最后不到 60 秒的条目会丢。
+    closeCacheSim();
     requestLog?.close();
     egress?.stopAll();
     process.exit(0);

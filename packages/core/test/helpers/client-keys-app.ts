@@ -81,6 +81,13 @@ export interface BuildOptions {
   delayMs?: number;
   /** Register a plugin that adds a `kiro_metering` usage extension. */
   extensionPlugin?: boolean;
+  /**
+   * Register a plugin that overrides standard usage fields, like `plugin-derived` in override
+   * mode. Only the fields given are overridden.
+   */
+  overridePlugin?: { input?: number; read?: number; write?: number };
+  /** Bounded retry budget for empty upstream streams (`Config.emptyStreamRetries`). */
+  emptyStreamRetries?: number;
 }
 
 export async function buildClientKeysApp(opts: BuildOptions = {}): Promise<ClientKeysApp> {
@@ -116,6 +123,21 @@ export async function buildClientKeysApp(opts: BuildOptions = {}): Promise<Clien
       event.addExtension('kiro_metering', { pool_used: 123 });
     });
   }
+  const override = opts.overridePlugin;
+  if (override) {
+    hookBus.registerUsageFinish('derived', (event: UsageFinishEvent) => {
+      const why = 'test override';
+      if (override.input !== undefined) {
+        event.overrideStandardField('input_tokens', override.input, why);
+      }
+      if (override.read !== undefined) {
+        event.overrideStandardField('cache_read_input_tokens', override.read, why);
+      }
+      if (override.write !== undefined) {
+        event.overrideStandardField('cache_creation_input_tokens', override.write, why);
+      }
+    });
+  }
   if (store) hookBus.registerUsageFinish('core:client-keys', clientKeyUsageHook(store));
   hookBus.registerUsageFinish('core:request-log', (event) => {
     noteRequestLog({ usage: requestLogUsage(event) });
@@ -140,7 +162,7 @@ export async function buildClientKeysApp(opts: BuildOptions = {}): Promise<Clien
     rejectUnsupportedDocuments: false,
     toolDescriptionMaxLen: 32_768,
     abortUpstreamOnDisconnect: false,
-    emptyStreamRetries: 0,
+    emptyStreamRetries: opts.emptyStreamRetries ?? 0,
     toolCallTextRescue: false,
     hookBus,
   };

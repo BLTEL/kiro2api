@@ -48,6 +48,17 @@ export interface RequestLogEntry {
   hasSession?: boolean;
   /** Client key that made the request (multi-key mode); unset for the system key and on rows before it was recorded. */
   clientKeyId?: string;
+  /**
+   * Usage as it went on the wire (`RequestLogBilled`), whatever produced it; the four fields
+   * above stay the gateway's own numbers, so the difference is the margin. Unset on rows logged
+   * before these columns existed and on requests that never produced a usage payload.
+   */
+  billedInputTokens?: number;
+  billedOutputTokens?: number;
+  billedCacheReadTokens?: number;
+  billedCacheWriteTokens?: number;
+  /** The cache simulation's verdict: `on`, or why this request was not simulated; unset while it is off. */
+  cacheSim?: string;
   errorType?: string;
   errorMessage?: string;
   errorDetail?: string;
@@ -168,6 +179,11 @@ CREATE TABLE IF NOT EXISTS requests (
   pool_pick TEXT,
   has_session INTEGER,
   client_key_id TEXT,
+  billed_input INTEGER,
+  billed_output INTEGER,
+  billed_cache_read INTEGER,
+  billed_cache_write INTEGER,
+  cache_sim TEXT,
   audit TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
@@ -190,6 +206,11 @@ const ADDED_COLUMNS: [string, string][] = [
   ['pool_pick', 'TEXT'],
   ['has_session', 'INTEGER'],
   ['client_key_id', 'TEXT'],
+  ['billed_input', 'INTEGER'],
+  ['billed_output', 'INTEGER'],
+  ['billed_cache_read', 'INTEGER'],
+  ['billed_cache_write', 'INTEGER'],
+  ['cache_sim', 'TEXT'],
   ['audit', 'TEXT'],
 ];
 
@@ -301,6 +322,11 @@ function fromRow(r: Row): RequestLogEntry {
     poolPick: poolPickOf(r.pool_pick),
     hasSession: flag(r.has_session),
     clientKeyId: str(r.client_key_id),
+    billedInputTokens: num(r.billed_input),
+    billedOutputTokens: num(r.billed_output),
+    billedCacheReadTokens: num(r.billed_cache_read),
+    billedCacheWriteTokens: num(r.billed_cache_write),
+    cacheSim: str(r.cache_sim),
     errorType: str(r.error_type),
     errorMessage: str(r.error_message),
     errorDetail: str(r.error_detail),
@@ -379,14 +405,17 @@ export class RequestLogStore {
         cache_read_tokens, cache_write_tokens, context_tokens, credits, metering_lost,
         stop_reason, tool_names, empty_attempts, error_type, error_message, error_detail,
         client_disconnected, client_ip, user_agent, throttle_retries, throttle_wait_ms, accounting,
-        pool_pick, has_session, client_key_id, audit
+        pool_pick, has_session, client_key_id,
+        billed_input, billed_output, billed_cache_read, billed_cache_write, cache_sim, audit
       ) VALUES (
         @ts, @reqId, @method, @path, @model, @stream, @thinking, @effort, @accountId, @accountName,
         @accountsTried, @status, @durationMs, @ttftMs, @inputTokens, @outputTokens,
         @cacheReadTokens, @cacheWriteTokens, @contextTokens, @credits, @meteringLost,
         @stopReason, @toolNames, @emptyAttempts, @errorType, @errorMessage, @errorDetail,
         @clientDisconnected, @clientIp, @userAgent, @throttleRetries, @throttleWaitMs, @accounting,
-        @poolPick, @hasSession, @clientKeyId, @audit
+        @poolPick, @hasSession, @clientKeyId,
+        @billedInputTokens, @billedOutputTokens, @billedCacheReadTokens, @billedCacheWriteTokens,
+        @cacheSim, @audit
       )`);
   }
 
@@ -428,6 +457,11 @@ export class RequestLogStore {
       poolPick: e.poolPick ?? null,
       hasSession: e.hasSession === undefined ? null : e.hasSession ? 1 : 0,
       clientKeyId: e.clientKeyId ?? null,
+      billedInputTokens: e.billedInputTokens ?? null,
+      billedOutputTokens: e.billedOutputTokens ?? null,
+      billedCacheReadTokens: e.billedCacheReadTokens ?? null,
+      billedCacheWriteTokens: e.billedCacheWriteTokens ?? null,
+      cacheSim: e.cacheSim ?? null,
       audit: e.audit ?? null,
     });
   }
@@ -656,6 +690,11 @@ export function entryFromDraft(
     poolPick: d.poolPick,
     hasSession: d.hasSession,
     clientKeyId: d.clientKeyId,
+    billedInputTokens: d.billed?.inputTokens,
+    billedOutputTokens: d.billed?.outputTokens,
+    billedCacheReadTokens: d.billed?.cacheReadTokens,
+    billedCacheWriteTokens: d.billed?.cacheWriteTokens,
+    cacheSim: d.cacheSim,
     errorType: d.errorType,
     errorMessage: d.errorMessage,
     errorDetail: d.errorDetail?.slice(0, 1000),
