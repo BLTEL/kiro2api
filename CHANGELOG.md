@@ -1,3 +1,10 @@
+## [1.14.1](https://github.com/BLTEL/kiro2api/compare/v1.14.0...v1.14.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ci:** 发版镜像名把 owner 转成小写，不再因大写仓库名构建失败 ([aae28d5](https://github.com/BLTEL/kiro2api/commit/aae28d544cffb2dd4d388884d602331f8d1bcbeb))
+
 # [1.14.0](https://github.com/BLTEL/kiro2api/compare/v1.13.0...v1.14.0) (2026-12-31)
 
 
