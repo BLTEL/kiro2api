@@ -1,3 +1,16 @@
+# [1.16.0](https://github.com/BLTEL/kiro2api/compare/v1.15.0...v1.16.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **pool:** 管理页「添加账号」的标签页在窄屏下换行而不是挤出横向滚动 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([34c155b](https://github.com/BLTEL/kiro2api/commit/34c155ba2d4d6d3091b48c13d0e51b4b494b472d))
+
+
+### Features
+
+* **pool:** 号池能加 Kiro API Key 账号，不刷新也不泄露 key ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([75bd2d7](https://github.com/BLTEL/kiro2api/commit/75bd2d72f56b15b0cdd943e468cc2aa8e199fd7d))
+* **pool:** 已有账号能原地重新登录或换凭据，名字、出口和统计都保留 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([972375b](https://github.com/BLTEL/kiro2api/commit/972375b52a7cc072b92f7afd65522c7c8dbf930b))
+
 # [1.15.0](https://github.com/BLTEL/kiro2api/compare/v1.14.1...v1.15.0) (2026-12-31)
 
 
