@@ -363,7 +363,7 @@ async function main(): Promise<void> {
   // 算错。method/url 补进自定义那条 → 每请求一行,信息不减。
   const app = Fastify({
     loggerInstance: logger,
-    bodyLimit: 50 * 1024 * 1024, // 50 MB
+    bodyLimit: config.requestBodyLimitBytes, // KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB,默认 50 MB
     forceCloseConnections: 'idle',
     disableRequestLogging: true,
   });
@@ -426,6 +426,7 @@ async function main(): Promise<void> {
     captureEmptyDir: config.captureEmptyDir,
     toolCallTextRescue: config.toolCallTextRescue,
     hookBus,
+    bodyLimit: config.requestBodyLimitBytes,
   };
 
   // 完整 wire 端点：usage 含 plugin 注入的扩展（如 `usage.kiro_metering`）。

@@ -202,6 +202,64 @@ describe('envSchema - KIRO2CLAUDE_UPSTREAM_MAX_SOCKETS', () => {
   });
 });
 
+describe('envSchema - KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB', () => {
+  const MB = 1024 * 1024;
+
+  it('defaults to 50 MB — the limit that was hard-coded before it became configurable', () => {
+    const result = envSchema.safeParse(MINIMAL_ENV);
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB).toBe(50);
+      expect(envToConfig(result.data).requestBodyLimitBytes).toBe(50 * MB);
+    }
+  });
+
+  it('accepts the bounds 1 and 200 and maps MB to bytes', () => {
+    for (const [raw, mb] of [
+      ['1', 1],
+      ['200', 200],
+    ] as const) {
+      const result = envSchema.safeParse({
+        ...MINIMAL_ENV,
+        KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB: raw,
+      });
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB).toBe(mb);
+        expect(envToConfig(result.data).requestBodyLimitBytes).toBe(mb * MB);
+      }
+    }
+  });
+
+  it('rejects values outside 1..200', () => {
+    for (const raw of ['0', '201']) {
+      const result = envSchema.safeParse({
+        ...MINIMAL_ENV,
+        KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB: raw,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(formatEnvError(result.error)).toMatch(
+          /KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB out of range \(1-200\)/,
+        );
+      }
+    }
+  });
+
+  it('rejects a non-integer value', () => {
+    const result = envSchema.safeParse({
+      ...MINIMAL_ENV,
+      KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB: '1.5',
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(formatEnvError(result.error)).toMatch(
+        /KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB must be an integer/,
+      );
+    }
+  });
+});
+
 describe('envSchema - KIRO2CLAUDE_ABORT_UPSTREAM_ON_DISCONNECT', () => {
   it('defaults to false and maps to config.abortUpstreamOnDisconnect', () => {
     const result = envSchema.safeParse(MINIMAL_ENV);

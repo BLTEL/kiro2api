@@ -119,6 +119,7 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 | `KIRO2CLAUDE_REQUEST_LOG_DAYS` | 请求日志保留天数，默认 30，设为 0 关闭 |
 | `KIRO2CLAUDE_REQUEST_LOG_FILE` | 请求日志文件，默认是 accounts 文件同目录的 `requests.db` |
 | `KIRO2CLAUDE_HOST` / `KIRO2CLAUDE_PORT` | 监听地址和端口，默认 `127.0.0.1:8080`，容器里要设成 `0.0.0.0` |
+| `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` | 请求体上限（MB），默认 50，范围 1–200，超出回 413 |
 
 完整配置见 [.env.example](.env.example)。
 

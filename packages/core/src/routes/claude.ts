@@ -14,12 +14,13 @@ import type { FastifyInstance } from 'fastify';
 
 import { countTokens, createPostMessages, getModels } from '../claude/handlers.js';
 import type { KiroProvider } from '../kiro/provider.js';
+import { DEFAULT_REQUEST_BODY_LIMIT_MB } from '../model/schemas/config-schema.js';
 import type { HookBus } from '../plugin-host/index.js';
 import { createApiKeyAuthHook } from '../shared/auth-hook.js';
 import { withRequestLog } from '../shared/request-log.js';
 
-/** Maximum request body size (50 MB) */
-export const MAX_BODY_SIZE = 50 * 1024 * 1024;
+/** Request body limit when `deps.bodyLimit` is unset (bytes; same default as `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB`). */
+export const DEFAULT_BODY_LIMIT_BYTES = DEFAULT_REQUEST_BODY_LIMIT_MB * 1024 * 1024;
 
 // Local proxy — allow all origins so any downstream Claude SDK client can call it.
 const corsOptions = {
@@ -57,6 +58,8 @@ export interface ClaudeRoutesDeps {
   toolCallTextRescue: boolean;
   /** Plugin hook bus — passed to handlers for usage wire format shaping. */
   hookBus: HookBus;
+  /** 详见 `Config.requestBodyLimitBytes`。模型路由的请求体上限(字节);未设 = `DEFAULT_BODY_LIMIT_BYTES`。 */
+  bodyLimit?: number;
 }
 
 export async function registerClaudeRoutes(
@@ -70,8 +73,9 @@ export async function registerClaudeRoutes(
   // `ClaudeRoutesDeps` is a structural supertype of `PostMessagesDeps` — the
   // extra `apiKey` field is harmless since interfaces aren't strict.
   const postMessagesHandler = createPostMessages(deps);
+  const bodyLimit = deps.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES;
 
   fastify.get('/models', getModels);
-  fastify.post('/messages', { bodyLimit: MAX_BODY_SIZE }, withRequestLog(postMessagesHandler));
-  fastify.post('/messages/count_tokens', { bodyLimit: MAX_BODY_SIZE }, countTokens);
+  fastify.post('/messages', { bodyLimit }, withRequestLog(postMessagesHandler));
+  fastify.post('/messages/count_tokens', { bodyLimit }, countTokens);
 }
