@@ -255,6 +255,8 @@ const DYNAMIC_SAMPLE_HEADERS = new Set([
   'host',
   'amz-sdk-invocation-id',
   'amz-sdk-request',
+  'x-amzn-kiro-attempt',
+  'x-kiro-attempt',
 ]);
 
 /** 抓包 `samples` 里的 KAS ListAvailableModels 样本 → 控制面头;缺样本时用内置快照。 */

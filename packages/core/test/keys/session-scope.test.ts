@@ -183,13 +183,13 @@ describe('system key: upstream conversation identity is unchanged', () => {
       {
         "claudeHeader": {
           "agentContinuationId": "20e1b42d-2782-4431-ba9c-8b4db195d5fa",
-          "agentMode": "vibe",
+          "agentMode": "default-v2",
           "conversationId": "sess_a76ac494-fcc8-4737-a5ca-9d9b46dea587",
           "rootConversationId": "sess_a76ac494-fcc8-4737-a5ca-9d9b46dea587",
         },
         "claudeMetadata": {
           "agentContinuationId": "a37c36b6-c7d1-49b3-9509-fa766fd701de",
-          "agentMode": "vibe",
+          "agentMode": "default-v2",
           "conversationId": "sess_528e850f-8929-4055-bad2-1736ca35aa8b",
           "rootConversationId": "sess_528e850f-8929-4055-bad2-1736ca35aa8b",
         },
@@ -201,13 +201,13 @@ describe('system key: upstream conversation identity is unchanged', () => {
         },
         "openaiChat": {
           "agentContinuationId": "840a0168-71f0-4d9f-8798-3d13daa7f1cb",
-          "agentMode": "vibe",
+          "agentMode": "default-v2",
           "conversationId": "sess_ffefed54-7e5c-4482-9682-1c5d8f32a371",
           "rootConversationId": "sess_ffefed54-7e5c-4482-9682-1c5d8f32a371",
         },
         "responsesRoot": {
           "agentContinuationId": "7e1c1af9-1c1b-47a2-ad29-cc3ea982fc2e",
-          "agentMode": "vibe",
+          "agentMode": "default-v2",
           "conversationId": "sess_2427ea73-1c7e-4664-bf5f-558c8fb52b1c",
           "rootConversationId": "sess_2427ea73-1c7e-4664-bf5f-558c8fb52b1c",
         },

@@ -113,7 +113,7 @@ GPT 的缓存折扣按 `conversationId` 给(Claude 按内容寻址、与 id 无�
 | `conversationId` | 顶层会话 `sess_<uuid>`,一个会话一个,`--resume` 不变;子会话是裸 UUID |
 | `rootConversationId` | 主会话等于自己;subagent 指向父会话 |
 | `agentContinuationId` | 一个用户轮次一个,轮内工具往返不变;子 agent 结果回到父会话时也不变 |
-| 顶层 `agentMode` | 主会话 `vibe`;`invoke_sub_agent` 的子会话为子 agent 的模式(`general-task-execution`) |
+| 顶层 `agentMode` | 主会话 `default-v2`（3.14.0 起；2.x 是 `vibe`）；`invoke_sub_agent` 的子会话为子 agent 的模式(`general-task-execution`) |
 | subagent | 独立会话:自己的 id 与 acid + 上面的 root / agentMode;结果以父会话的 tool result 返回 |
 
 - 客户端会话键:Chat / Responses 读 `prompt_cache_key`,Messages 读 `metadata.user_id` 里的 session,没有时依次认请求头 `x-session-affinity`、`x-session-id`、`session_id`(`claude/handlers.ts` 的 `SESSION_HEADERS`;值当会话键,与 metadata 的 session 走同一条派生,带 `x-claude-code-agent-id` 时同样映射成 subagent 会话);都没有时每请求随机,号池靠内容选号留在缓存所在的号上(见「号池调度」)。轮次由消息结构推出(`userTurnKey`:不含 tool_result 的 user 连串算一轮,夹在 tool_result 里的 reminder 不算;键 = 序号 + 本轮输入文本,上下文压缩时不复用旧 id)。
@@ -237,15 +237,16 @@ plugin-derived 据此反演(`gptCacheDerivedBreakdown`):按隐藏推理 = 0 解�
 - axios 会自动补 `accept` / `accept-encoding`,header 值置 `false` 才压得住(`SUPPRESS_AXIOS_DEFAULTS`)。
 - 交互与非交互是两种客户端身份:非交互(`--no-interactive`)发 `origin: AI_EDITOR`、归因头 `unrecognized`、UA 末尾 `acp-client/kiro-cli-non-interactive`;交互是 `KIRO_CLI`、`kiro-cli`、`acp-client/kiro-cli`。上游按 origin 注入不同的系统前缀、各自缓存。网关流量是交互式 agent,对齐交互身份。
 - 抓包:`scripts/capture-kiro-cli.sh` 在 `script` 伪终端里跑交互式 TUI,stdin 接 keepalive 撑着的管道(TUI 一 EOF 就退出,BSD `script` 不收 FIFO);`--trust-workspace` 只对本次生效。`KIRO_KAS_ENDPOINT` / `KIRO_KAS_CONTROL_PLANE_ENDPOINT` 交互与非交互都认,Rust 外壳靠临时 settings。别用 `KIRO_KAS_SERVER_PATH` 包装器:录出的 UA 是 `KAS/unknown`,不能当画像。
+- 3.14.0 抓包与 2.34.0 的差异:主会话 `agentMode` 从 `vibe` 变 `default-v2`,GAR 多一个静态头 `x-amzn-kiro-mode-identifier: default-v2`;重试头 `x-kiro-attempt` 改名 `x-amzn-kiro-attempt`;KAS 会先发一条 `agentMode=session-title` 的标题 GAR,抓包必须跳过;`kiro-cli profile` 只对 Pro 开放,抓外壳 UA 改跑 `whoami`(发 GetUsageLimits)。
 - 守卫 `test/static/kiro-wire-v3.test.ts`、`test/kiro/provider-v3-wire.test.ts`。
 
 ### 重试头的三个调用点
 
-`applyRetryHeaders`(`kiro/retry-executor.ts`)是 `amz-sdk-invocation-id` / `amz-sdk-request` / `x-kiro-attempt` wire 格式的唯一 owner(`attempt=N; max=M`、第 2 次起才有的 `ttl=`、`x-kiro-attempt` 的无空格分隔)。三个调用点差异只走参数:executor(`max=3` + Kiro 头)、OIDC refresh(`max=4`)、`getUsageLimits`(`max=1`,不发 Kiro 头)。后两者故意不接 `RetryExecutor`:它抛 `ProviderError`,而 `/kiro/usage` 与 capability 按 `KiroHttpError` 分流(`translateUsageError`),executor 的 body 分类器也是按 messages 端点设计的。抓包侧同名清单 = `scripts/capture-kiro-cli.sh` 的 `RETRY_HEADERS`(剔出 fixture)。别搬回 `provider.ts` 的 `buildHeaders`:那里每次调用生成新 uuid,每次重试都成了「attempt=1 的全新请求」。一次 `execute()` = 一次逻辑调用(共用 invocation-id、attempt 递增);空流重试每次重走 `execute()` = kiro-cli 的外层重试。
+`applyRetryHeaders`(`kiro/retry-executor.ts`)是 `amz-sdk-invocation-id` / `amz-sdk-request` / `x-amzn-kiro-attempt` wire 格式的唯一 owner(`attempt=N; max=M`、第 2 次起才有的 `ttl=`、`x-amzn-kiro-attempt` 的无空格分隔；3.14.0 起由 2.x 的 `x-kiro-attempt` 改名)。三个调用点差异只走参数:executor(`max=3` + Kiro 头)、OIDC refresh(`max=4`)、`getUsageLimits`(`max=1`,不发 Kiro 头)。后两者故意不接 `RetryExecutor`:它抛 `ProviderError`,而 `/kiro/usage` 与 capability 按 `KiroHttpError` 分流(`translateUsageError`),executor 的 body 分类器也是按 messages 端点设计的。抓包侧同名清单 = `scripts/capture-kiro-cli.sh` 的 `RETRY_HEADERS`(剔出 fixture)。别搬回 `provider.ts` 的 `buildHeaders`:那里每次调用生成新 uuid,每次重试都成了「attempt=1 的全新请求」。一次 `execute()` = 一次逻辑调用(共用 invocation-id、attempt 递增);空流重试每次重走 `execute()` = kiro-cli 的外层重试。
 
 ### web_search / web_fetch 分别在哪执行
 
-`web_search` → 走上游 `InvokeMCP`(`x-amz-target: KiroRuntimeService.InvokeMCP`、路径 `/`,body 是 JSON-RPC `tools/call` + `{name:'web_search',arguments:{query}}` + `profileArn`,不带 `x-amzn-kiro-profile-arn` 头与 `x-kiro-attempt`),所以网关代为执行(`claude/websearch.ts`);`web_fetch` → 零上游请求,客户端本地抓,网关不实现。网关只旁路「单个、名为 `web_search` 且 type 为 `web_search_YYYYMMDD` 的 hosted 工具」(Claude Code 的独立子请求),同名普通 function 仍交客户端执行。
+`web_search` → 走上游 `InvokeMCP`(`x-amz-target: KiroRuntimeService.InvokeMCP`、路径 `/`,body 是 JSON-RPC `tools/call` + `{name:'web_search',arguments:{query}}` + `profileArn`,不带 `x-amzn-kiro-profile-arn` 头与 `x-amzn-kiro-attempt`),所以网关代为执行(`claude/websearch.ts`);`web_fetch` → 零上游请求,客户端本地抓,网关不实现。网关只旁路「单个、名为 `web_search` 且 type 为 `web_search_YYYYMMDD` 的 hosted 工具」(Claude Code 的独立子请求),同名普通 function 仍交客户端执行。
 
 ### 工具调用往返与图片的 wire 形态
 

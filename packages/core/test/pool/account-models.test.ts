@@ -214,7 +214,7 @@ describe('listAvailableModels wire', () => {
     expect(h.Authorization).toBe('Bearer tok');
     expect(h.host).toBe('management.us-east-1.kiro.dev');
     expect(h['amz-sdk-request']).toBe('attempt=1; max=3');
-    expect(h).not.toHaveProperty('x-kiro-attempt');
+    expect(h).not.toHaveProperty('x-amzn-kiro-attempt');
     expect(h).not.toHaveProperty('x-amzn-kiro-client-attribution');
   });
 

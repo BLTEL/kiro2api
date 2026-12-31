@@ -76,13 +76,10 @@ WORKDIR /opt/kiro-cli-src
 # - zip 解压后会得到一个名为 `kirocli/` 的目录（官方分发约定）
 # - install.sh 默认会把二进制写到 $HOME/.local/bin，这里把 HOME 指向
 #   /opt/kiro-cli 让所有产物落在一个干净的前缀下，方便后续 stage COPY
-# - 用 bash 显式执行 install.sh：Arm learn 官方指南也是这么写的，避免
-#   某些 slim 镜像里 /bin/sh 是 dash 而脚本里有 bashism
-# - `--force`：install.sh 拒绝 root 安装（kiro-cli 1.29.7+ 行为），退出码
-#   为 1 并打印 "Installing as root is not supported"，即使 --force 也一样
-#   退出 1（但二进制本身已经被正确写入 .local/bin）。我们就是在一次性
-#   build 环境里，用 `|| true` 吃掉这个非零退出，再显式断言
-#   /opt/kiro-cli/.local/bin/kiro-cli 存在且可执行作为真正的成败判据
+# - 3.14.0 的 install.sh 参数是 `--global` / `--no-modify-path`（不再认
+#   --no-confirm / --force）；这里用 HOME=/opt/kiro-cli + --no-modify-path，
+#   让二进制落在干净前缀且不改 shell 启动文件。真正的成败判据仍是下面显式断言
+#   /opt/kiro-cli/.local/bin/kiro-cli 存在且可执行。
 RUN set -eux; \
     archive="${KIRO2CLAUDE_CLI_ARCHIVE}"; \
     if [ -z "${archive}" ]; then \
@@ -96,24 +93,16 @@ RUN set -eux; \
     unzip -q kiro-cli.zip; \
     test -f ./kirocli/install.sh || { echo "ERROR: 解压后没找到 kirocli/install.sh，zip 布局可能变了" >&2; ls -la; exit 1; }; \
     mkdir -p /opt/kiro-cli; \
-    HOME=/opt/kiro-cli bash ./kirocli/install.sh --no-confirm --force || true; \
+    HOME=/opt/kiro-cli bash ./kirocli/install.sh --no-modify-path || true; \
     test -x /opt/kiro-cli/.local/bin/kiro-cli || { echo "ERROR: install.sh 跑完了但 /opt/kiro-cli/.local/bin/kiro-cli 不存在或不可执行" >&2; exit 1; }; \
     ls -la /opt/kiro-cli/.local/bin; \
     rm -rf /opt/kiro-cli-src
 
-# 装主 kiro-cli 二进制 + kiro-cli-chat helper 到
-# /out/usr/local/bin，后续 stage 用一条 COPY --from 就能搬走。
+# 装 kiro-cli 到 /out/usr/local/bin，后续 stage 用一条 COPY --from 就能搬走。
 #
-# 二进制清单（来自 install.sh 在 /opt/kiro-cli/.local/bin/ 下的输出）：
-#   - kiro-cli      ~117MB  主二进制（login/whoami/profile/--version 等入口）
-#   - kiro-cli-chat ~300MB  `kiro-cli chat` 会 spawn 同目录下的 kiro-cli-chat 作为
-#                            helper；默认 HTTP 直发不调用它，opt-in 的 auto-capture
-#                            （KIRO2CLAUDE_AUTO_CAPTURE_PROFILE）实时抓 profile 时会
-#                            用到，缺它则回落到仓库里的 baked fixture
-#   - kiro-cli-term ~200MB  本项目无任何代码路径调 `kiro-cli term`，省掉
-#
-# 镜像大小：t3.nano (512MiB) 上装全部二进制会 OOM；现机型 t3.micro (1 GiB)，
-# ~450MB 镜像（主二进制 + kiro-cli-chat）docker pull 不会 OOM。
+# 3.14.0 起分发包是单二进制（chat runtime 已并入 kiro-cli），不再有
+# kiro-cli-chat / kiro-cli-term；旧版本 install.sh 若还产出 kiro-cli-chat，
+# 这里也一并复制，兼容切回旧 fixture 的构建。
 #
 # 防御：如果 install.sh 在新版 kiro-cli 中改了二进制路径或名字，
 # `test -x` 断言会让 build 立即失败，而不是部署后 crash-loop。
@@ -121,9 +110,9 @@ RUN set -eux; \
 # 注意：避免在 RUN `\` 续行块里穿插 Dockerfile `#` 注释——parser 的处理
 # 行为在不同版本下不完全一致，踩过一次坑。
 RUN set -eux; \
-    test -x /opt/kiro-cli/.local/bin/kiro-cli-chat || { echo "ERROR: 缺少 /opt/kiro-cli/.local/bin/kiro-cli-chat。install.sh 输出布局可能在新版本中改变，请检查上一步 ls -la /opt/kiro-cli/.local/bin 的输出" >&2; exit 1; }; \
-    install -Dm755 /opt/kiro-cli/.local/bin/kiro-cli      /out/usr/local/bin/kiro-cli; \
-    install -Dm755 /opt/kiro-cli/.local/bin/kiro-cli-chat /out/usr/local/bin/kiro-cli-chat; \
+    test -x /opt/kiro-cli/.local/bin/kiro-cli || { echo "ERROR: 缺少 /opt/kiro-cli/.local/bin/kiro-cli。install.sh 输出布局可能在新版本中改变，请检查上一步 ls -la /opt/kiro-cli/.local/bin 的输出" >&2; exit 1; }; \
+    install -Dm755 /opt/kiro-cli/.local/bin/kiro-cli /out/usr/local/bin/kiro-cli; \
+    if [ -x /opt/kiro-cli/.local/bin/kiro-cli-chat ]; then install -Dm755 /opt/kiro-cli/.local/bin/kiro-cli-chat /out/usr/local/bin/kiro-cli-chat; fi; \
     ls -la /out/usr/local/bin
 
 # 运行 --version 校验：必须和 ARG KIRO2CLAUDE_CLI_VERSION 逐字节一致。
@@ -230,9 +219,9 @@ ARG KIRO2CLAUDE_IMAGE_SOURCE=https://github.com/BLTEL/kiro2api
 # 安装 curl 用于 HEALTHCHECK（slim 镜像不自带）
 #
 # Chromium / Electron-style runtime libs(libasound2 + 一组 X11/font/gtk so):
-# kiro-cli-chat 内置 chromium-style runtime, 会 dlopen 一票 .so(详见 fetcher
-# stage 注释)。这些库 slim 镜像默认不装, 缺 libasound.so.2 等会让 kiro-cli-chat
-# 启动期立即 exit 127, 显式列出避免遗漏。
+# kiro-cli 内置的 chat runtime 会 dlopen 一票 .so(详见 fetcher stage 注释)。
+# 这些库 slim 镜像默认不装, 缺 libasound.so.2 等会让 chat 启动期立即 exit 127,
+# 显式列出避免遗漏。
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       tini ca-certificates curl \
@@ -285,7 +274,7 @@ WORKDIR /data
 EXPOSE 8080
 
 # 默认：
-#   - 容器内 auto-capture 关闭。镜像里已经装了 kiro-cli + kiro-cli-chat,
+#   - 容器内 auto-capture 关闭。镜像里已经装了 kiro-cli(3.14.0 起 chat 已并入),
 #     scripts/capture-kiro-cli.sh 能正常 spawn `kiro-cli chat`,所以从二进制
 #     可用性角度可以打开。但 auto-capture 在启动期会用真实 token 发一次
 #     "ping" 请求消耗额度,生产环境通常依赖 fixture/FALLBACK_PROFILE 已经够用,

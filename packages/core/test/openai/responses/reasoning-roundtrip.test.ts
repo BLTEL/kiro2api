@@ -391,7 +391,7 @@ describe('session key → conversationId', () => {
     expect(cs(0).rootConversationId).toBe(ids[0]);
     expect(cs(2).rootConversationId).toBe(ids[0]);
     expect(cs(4).rootConversationId).toBe(ids[0]);
-    expect(rec.bodies[0].agentMode).toBe('vibe');
+    expect(rec.bodies[0].agentMode).toBe('default-v2');
     expect(rec.bodies[2].agentMode).toBe('general-task-execution');
     expect(cs(2).agentContinuationId).toBeTypeOf('string');
     expect(cs(2).agentContinuationId).not.toBe(cs(0).agentContinuationId);

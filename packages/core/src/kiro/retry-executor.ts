@@ -61,7 +61,7 @@
  * - `label`         — free-form string for log correlation
  * - `buildUrl`      — per-credential URL (region-dependent host; every KAS call POSTs to `/`)
  * - `buildHeaders`  — per-operation headers (GAR / MCP differ in static set and target)
- * - `kiroAttemptHeader` — whether `x-kiro-attempt` is sent (KAS omits it on InvokeMCP)
+ * - `kiroAttemptHeader` — whether `x-amzn-kiro-attempt` is sent (KAS omits it on InvokeMCP)
  * - `transformBody` — request body shaping (both inject profileArn into the body)
  * - `axiosConfig`   — response type (json / arraybuffer / stream) and extras
  * - `readErrorBody` — how to drain the response body into a string for
@@ -158,7 +158,7 @@ export interface RetryableRequest {
     token: string,
     host: string,
   ): Record<string, string | false>;
-  /** `x-kiro-attempt` on every attempt (default true). KAS omits it on InvokeMCP. */
+  /** `x-amzn-kiro-attempt` on every attempt (default true). KAS omits it on InvokeMCP. */
   kiroAttemptHeader?: boolean;
   /** Transform the body just before sending (e.g. inject profileArn). */
   transformBody(body: string, credentials: KiroCredentials): string;
@@ -189,7 +189,7 @@ export interface RetryHeaderOptions {
   /** 声明给上游的最大 attempt 数。默认 `KIRO_MAX_ATTEMPTS`。 */
   maxAttempts?: number;
   /**
-   * 是否发 `x-kiro-attempt`。默认发。⚠ 置 false 不是风格选择:那是 Kiro 自定义头,
+   * 是否发 `x-amzn-kiro-attempt`。默认发。⚠ 置 false 不是风格选择:那是 Kiro 自定义头,
    * 只在**抓到过**的端点上发——没有抓包证据就加,等于凭空改变客户端画像。
    */
   kiroAttemptHeader?: boolean;
@@ -197,19 +197,19 @@ export interface RetryHeaderOptions {
 
 /**
  * 注入 kiro-cli 的重试头。**格式的唯一 owner**:`attempt=N; max=M` 的拼法、第 2 次
- * 起才出现的 `ttl=`、以及 `x-kiro-attempt` 的分隔符差异(`;` 无空格)全在这里,别在
+ * 起才出现的 `ttl=`、以及 `x-amzn-kiro-attempt` 的分隔符差异(`;` 无空格)全在这里,别在
  * 调用点手写字面量:同一份 wire 语法散在多处,改一处就漂移。
  *
  * ⚠ 也别放进 `provider.ts` 的 `buildHeaders`:它每个 attempt 调一次,在那里生成 uuid 会让
  * 上游看到的每次重试都成了「attempt=1 的全新请求」。invocation-id 的生命周期属于**调用方**
  * (一次 `execute()` = 一次逻辑调用),所以它是参数而不是本函数生成的。
  *
- * 2.21.1 实测形态(`scripts/capture-kiro-cli.sh` 抓包):
+ * 3.14.0 实测形态(`scripts/capture-kiro-cli.sh` 抓包;2.x 的 Kiro 头名是 `x-kiro-attempt`):
  * ```
  * amz-sdk-invocation-id: <uuid>                      # 同一逻辑调用的所有 attempt 共用
  * amz-sdk-request:       attempt=1; max=3            # 首次
  * amz-sdk-request:       ttl=20260906T054900Z; attempt=2; max=3   # 第 2 次起多出 ttl
- * x-kiro-attempt:        2;max=3                     # 2.21.1 新增的 Kiro 自定义头
+ * x-amzn-kiro-attempt:   2;max=3                     # 3.14.0 起由 x-kiro-attempt 改名(2.21.1 引入)
  * ```
  */
 export function applyRetryHeaders(
@@ -225,7 +225,7 @@ export function applyRetryHeaders(
       ? `ttl=${new Date(Date.now() + SDK_TTL_MS).toISOString().replace(ISO_BASIC_STRIP, '')}; `
       : '';
   headers['amz-sdk-request'] = `${ttl}attempt=${attempt}; max=${max}`;
-  if (opts.kiroAttemptHeader !== false) headers['x-kiro-attempt'] = `${attempt};max=${max}`;
+  if (opts.kiroAttemptHeader !== false) headers['x-amzn-kiro-attempt'] = `${attempt};max=${max}`;
 }
 
 export class RetryExecutor {

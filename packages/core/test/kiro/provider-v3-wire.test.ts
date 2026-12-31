@@ -45,23 +45,25 @@ describe('upstream wire follows kiro-cli V3 (KAS)', () => {
     expect(req.headers['x-amz-target']).toBe('KiroRuntimeService.GenerateAssistantResponse');
     expect(req.headers['user-agent']).toMatch(/^aws-sdk-js\/.* api\/kiroruntime#/);
     expect(req.headers['x-amzn-kiro-client-attribution']).toBe('kiro-cli');
+    expect(req.headers['x-amzn-kiro-mode-identifier']).toBe('default-v2');
     expect(req.headers['x-amzn-codewhisperer-optout']).toBe('true');
     expect(req.headers.connection).toBe('keep-alive');
     expect(req.headers.accept).toBe(false);
     expect(req.headers['accept-encoding']).toBe(false);
-    expect(req.headers['x-kiro-attempt']).toBe('1;max=3');
+    expect(req.headers['x-amzn-kiro-attempt']).toBe('1;max=3');
     expect(JSON.parse(req.body).profileArn).toBe(ARN);
   });
 
-  it('InvokeMCP: root path, no attribution / profile-arn header / x-kiro-attempt, profileArn in body', async () => {
+  it('InvokeMCP: root path, no attribution / profile-arn header / x-amzn-kiro-attempt, profileArn in body', async () => {
     const { provider, sent } = makeProvider();
     await provider.callMcp(JSON.stringify({ id: 'x', jsonrpc: '2.0', method: 'tools/call' }));
     const [req] = sent;
     expect(req.url).toBe('https://runtime.us-east-1.kiro.dev/');
     expect(req.headers['x-amz-target']).toBe('KiroRuntimeService.InvokeMCP');
     expect(req.headers).not.toHaveProperty('x-amzn-kiro-client-attribution');
+    expect(req.headers).not.toHaveProperty('x-amzn-kiro-mode-identifier');
     expect(req.headers).not.toHaveProperty('x-amzn-kiro-profile-arn');
-    expect(req.headers).not.toHaveProperty('x-kiro-attempt');
+    expect(req.headers).not.toHaveProperty('x-amzn-kiro-attempt');
     expect(req.headers['amz-sdk-request']).toBe('attempt=1; max=3');
     expect(JSON.parse(req.body).profileArn).toBe(ARN);
   });
