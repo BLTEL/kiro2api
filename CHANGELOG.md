@@ -1,3 +1,17 @@
+# [1.17.0](https://github.com/BLTEL/kiro2api/compare/v1.16.0...v1.17.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **security-audit:** 超时和状态码配置不再静默失效，凭据扫描不再误判数字 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([112264a](https://github.com/BLTEL/kiro2api/commit/112264a71c7bd94718ea56ae6a927e8ac0e161a0))
+
+
+### Features
+
+* **security-audit:** 插件随 core 进镜像并补齐配置和文档 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([f673cdd](https://github.com/BLTEL/kiro2api/commit/f673cddbc0cb4274d50b6331502aceca3cb8ef36))
+* **security-audit:** 请求发上游前能按关键词和凭据扫描记录或拦截 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([6a25f84](https://github.com/BLTEL/kiro2api/commit/6a25f840e47af795c4d3d900d0c91c55d31ce1c8))
+* **security-audit:** 请求可交给审核接口判定并缓存、记入黑名单 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([ca2486e](https://github.com/BLTEL/kiro2api/commit/ca2486e204801ddd18bed32da4f44ad39a54dd48))
+
 # [1.16.0](https://github.com/BLTEL/kiro2api/compare/v1.15.0...v1.16.0) (2026-12-31)
 
 
