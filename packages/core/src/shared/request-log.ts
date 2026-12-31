@@ -112,6 +112,8 @@ export interface RequestLogDraft {
   finishedAt?: number;
   clientDisconnected?: boolean;
   handlerDone: boolean;
+  /** Request-audit outcome, see `RequestContext.audit`; unset without an audit hook. */
+  audit?: string;
 }
 
 export type RequestLogPatch = Partial<

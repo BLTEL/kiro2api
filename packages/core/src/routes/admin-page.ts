@@ -887,10 +887,16 @@ a { color: var(--accent); }
     var b = this; b.disabled = true; setMsg('导入并验证中…', true);
     api('POST', '/accounts/import', { text: $('pText').value, name: $('pName').value }).then(function (r) {
       var ok = r.results.filter(function (x) { return x.verified; }).length;
-      var lines = ['导入 ' + r.results.length + ' 个，验证通过 ' + ok + ' 个。'];
+      var dups = r.duplicates || [];
+      var head = '导入 ' + r.results.length + ' 个';
+      if (r.results.length) head += '，验证通过 ' + ok + ' 个';
+      if (dups.length) {
+        head += '，已存在 ' + dups.length + ' 个（' + dups.map(function (x) { return x.name; }).join('、') + '），未重复添加';
+      }
+      var lines = [head + '。'];
       r.results.forEach(function (x) { if (!x.verified) lines.push(x.id + ' 验证失败：' + x.error); });
       (r.errors || []).forEach(function (x) { lines.push(x); });
-      setMsg(lines.join('\\n'), ok === r.results.length && !(r.errors || []).length);
+      setMsg(lines.join('\\n'), ok === r.results.length && !dups.length && !(r.errors || []).length);
       if (ok) { $('pText').value = ''; $('pFiles').innerHTML = ''; }
       load();
     }).catch(function (e) { setMsg('导入失败：' + e.message); }).then(function () { b.disabled = false; });

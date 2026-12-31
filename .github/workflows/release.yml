@@ -1,7 +1,7 @@
 # ============================================================
 # release.yml — conventional-commits 驱动的自动发布(单 workflow)
 # ============================================================
-# 每次 push 到 master:先跑 lint + typecheck + build + test 门禁,再由
+# 每次 push 到 main:先跑 lint + typecheck + build + test 门禁,再由
 # semantic-release 分析 conventional commits 决定版本号,自动完成:
 #   - 写回 packages/core/package.json.version(镜像 tag 真相源)
 #   - 生成 / 更新 CHANGELOG.md
@@ -28,7 +28,7 @@ name: Release
 
 on:
   push:
-    branches: [master]
+    branches: [main]
 
 # 防并发发布:同分支多次 push 串行等待(绝不 cancel-in-progress——发布
 # 中途被抢占会留下"tag 已打、镜像未建"的半成品状态)。

@@ -37,8 +37,10 @@ export function createApiKeyAuthHook(apiKey: string, clientKeys?: ClientKeyResol
 
     const found = key && clientKeys ? clientKeys.resolve(key) : undefined;
     const ctx = getRequestContext();
-    // Without a request context the key's usage could not be counted: refuse rather than serve it unmetered.
-    if (found?.enabled && ctx) {
+    // Without a request context, or without an id to count against, the key's usage could not be
+    // recorded and its limit would not hold: refuse rather than serve it unmetered. The store
+    // rejects a record without an id when it loads the file; this is the backstop.
+    if (found?.enabled && found.id && ctx) {
       ctx.clientKey = { id: found.id };
       ctx.stripPluginUsage = true;
       return;
@@ -51,10 +53,12 @@ export function createApiKeyAuthHook(apiKey: string, clientKeys?: ClientKeyResol
         ? 'missing_key'
         : !found
           ? 'invalid_key'
-          : found.enabled
-            ? 'no_request_context'
-            : 'disabled_key',
-      client_key_id: found?.id,
+          : !found.enabled
+            ? 'disabled_key'
+            : !found.id
+              ? 'key_without_id'
+              : 'no_request_context',
+      client_key_id: found?.id || undefined,
     });
     reply.status(401).send(authenticationError());
   };

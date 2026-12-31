@@ -75,9 +75,12 @@ export interface ClientKeyPatch {
 }
 
 interface StoreFile {
-  version: 1;
+  version: typeof FILE_VERSION;
   keys: StoredClientKey[];
 }
+
+/** Only this version is read and written; see `load`. */
+const FILE_VERSION = 1;
 
 const SAVE_DEBOUNCE_MS = 5_000;
 const PREFIX_LENGTH = 7;
@@ -120,6 +123,45 @@ function count(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
 }
 
+/** A finite number >= 0 — what every stored count and limit has to be. */
+function isCount(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+/**
+ * The record's usage, with the fields this version does not know kept and the ones it does
+ * checked (`load`). Absent usage starts at zero: a hand-written key may leave it out.
+ */
+function checkUsage(raw: unknown, at: (what: string) => never): ClientKeyUsage {
+  if (raw === undefined) return emptyUsage();
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) at('has a non-object "usage"');
+  const usage = raw as Record<string, unknown>;
+  if (usage.credits !== undefined && !isCount(usage.credits)) {
+    at('has a "usage.credits" that is not a finite number >= 0');
+  }
+  const bucket = (name: 'ok' | 'failed'): ClientKeyBucket => {
+    const value = usage[name];
+    if (value === undefined) return emptyBucket();
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      at(`has a non-object "usage.${name}"`);
+    }
+    const raw = value as Record<string, unknown>;
+    for (const field of Object.keys(emptyBucket())) {
+      if (raw[field] !== undefined && !isCount(raw[field])) {
+        at(`has a "usage.${name}.${field}" that is not a finite number >= 0`);
+      }
+    }
+    return { ...emptyBucket(), ...(raw as Partial<ClientKeyBucket>) };
+  };
+  return {
+    ...emptyUsage(),
+    ...(usage as Partial<ClientKeyUsage>),
+    credits: usage.credits === undefined ? 0 : (usage.credits as number),
+    ok: bucket('ok'),
+    failed: bucket('failed'),
+  };
+}
+
 export class ClientKeyStore {
   readonly filePath: string;
   #keys: StoredClientKey[] = [];
@@ -131,7 +173,13 @@ export class ClientKeyStore {
     this.filePath = path.resolve(filePath);
   }
 
-  /** Reads the file; a missing file means no keys. Throws on a file it cannot use. */
+  /**
+   * Reads the file; a missing file means no keys. A file it cannot use throws, and the caller
+   * (index.ts) refuses to start: until the admin API exists, hand-written JSON is the only way
+   * to add a key, and a record silently skipped (or read with a field of the wrong type) looks
+   * like a working key while the limit does not hold. The message says which record and which
+   * field, never the key material.
+   */
   load(): void {
     if (!fs.existsSync(this.filePath)) {
       this.#keys = [];
@@ -140,23 +188,36 @@ export class ClientKeyStore {
     }
     const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<StoreFile> &
       Record<string, unknown>;
-    if (!Array.isArray(raw.keys)) {
-      throw new Error(`client keys file ${this.filePath} has no "keys" array`);
+    const bad = (what: string): never => {
+      throw new Error(`client keys file ${this.filePath}: ${what}`);
+    };
+    // Absent = a file written before the field existed, which is version 1.
+    if (raw.version !== undefined && raw.version !== FILE_VERSION) {
+      bad(`unsupported version ${JSON.stringify(raw.version)}, this build reads ${FILE_VERSION}`);
     }
-    const { version: _version, keys, ...extra } = raw;
-    this.#extra = extra;
-    this.#keys = keys.map((k) => {
-      const usage: Partial<ClientKeyUsage> = k.usage ?? {};
-      return {
-        ...k,
-        usage: {
-          ...emptyUsage(),
-          ...usage,
-          ok: { ...emptyBucket(), ...usage.ok },
-          failed: { ...emptyBucket(), ...usage.failed },
-        },
-      };
+    if (!Array.isArray(raw.keys)) bad('has no "keys" array');
+    const { version: _version, keys, ...extra } = raw as StoreFile & Record<string, unknown>;
+    const ids = new Set<string>();
+    const parsed = keys.map((k, i) => {
+      const at = (what: string): never => bad(`keys[${i}] ${what}`);
+      if (typeof k !== 'object' || k === null || Array.isArray(k)) at('is not an object');
+      const key = k as unknown as Record<string, unknown>;
+      const id = key.id;
+      if (typeof id !== 'string' || id.trim() === '') at('has no "id"');
+      if (ids.has(id as string)) at('has an "id" another key already uses');
+      ids.add(id as string);
+      if (typeof key.keySha256 !== 'string' || !SHA256_HEX.test(key.keySha256)) {
+        at('has no "keySha256" of 64 lowercase hex characters');
+      }
+      if (typeof key.enabled !== 'boolean') at('has no boolean "enabled"');
+      if (typeof key.name !== 'string') at('has no string "name"');
+      if (key.creditLimit !== undefined && !isCount(key.creditLimit)) {
+        at('has a "creditLimit" that is not a finite number >= 0');
+      }
+      return { ...(key as unknown as StoredClientKey), usage: checkUsage(key.usage, at) };
     });
+    this.#extra = extra;
+    this.#keys = parsed;
   }
 
   list(): readonly StoredClientKey[] {
@@ -282,7 +343,7 @@ export class ClientKeyStore {
       clearTimeout(this.#timer);
       this.#timer = undefined;
     }
-    const data = { ...this.#extra, version: 1, keys: this.#keys };
+    const data = { ...this.#extra, version: FILE_VERSION, keys: this.#keys };
     const tmp = `${this.filePath}.${process.pid}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });

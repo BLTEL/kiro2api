@@ -1,3 +1,55 @@
+## [1.14.1](https://github.com/BLTEL/kiro2api/compare/v1.14.0...v1.14.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ci:** 发版镜像名把 owner 转成小写，不再因大写仓库名构建失败 ([aae28d5](https://github.com/BLTEL/kiro2api/commit/aae28d544cffb2dd4d388884d602331f8d1bcbeb))
+
+# [1.14.0](https://github.com/BLTEL/kiro2api/compare/v1.13.0...v1.14.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **core:** 审计拒绝文案按 code point 截断,不再切出半个代理对 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([0eb6b76](https://github.com/BLTEL/kiro2api/commit/0eb6b768fb4254f1af4023d5a8c13a8071081647))
+* **core:** 审计插件 10 秒不回复时请求照常放行,不再一直挂着 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([6844664](https://github.com/BLTEL/kiro2api/commit/68446649b79e288758d5e7b37beaa42a8e279e24))
+* **core:** 审计插件回的 401 / 403 改成 400,不再被当成 Key 失效 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([8cbede7](https://github.com/BLTEL/kiro2api/commit/8cbede7c28256f825c2060a89ff484e15852df2a))
+* **core:** 审计插件给的拒绝文案截到 500 字再发给客户端 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([84ceebd](https://github.com/BLTEL/kiro2api/commit/84ceebdabc6cac77886e92b8da6d2505ab3ffe20))
+* **core:** 审计看到本轮发给上游的全部用户文字,末尾多条 user 消息不再绕过 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([f7870e2](https://github.com/BLTEL/kiro2api/commit/f7870e20bc2bf907f60bf87e8e7235a9c5a7f857))
+* **core:** 客户端 Key 文件里的记录字段不合法时拒绝启动 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([6c1c1cb](https://github.com/BLTEL/kiro2api/commit/6c1c1cb757946e006cd16f6a4b1149d9c94f78d5))
+* **core:** 带上游状态码的内部异常不再被当成客户端错误 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([f6b3f12](https://github.com/BLTEL/kiro2api/commit/f6b3f12997b797b77c8d8fbf97744c5ae7c08c4f))
+* **core:** 序列化失败的响应不再带出内部异常文本 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([a0457b6](https://github.com/BLTEL/kiro2api/commit/a0457b662e04a062d8cfdf04cef0afa844c3a8ca))
+* **core:** 没分类的路由异常回 500 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([1ad2bd5](https://github.com/BLTEL/kiro2api/commit/1ad2bd579a59f62fe6de4c473806f27c6b6b8e63))
+* **core:** 没带 Key 的请求在读请求体之前就回 401 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([8c2e3d3](https://github.com/BLTEL/kiro2api/commit/8c2e3d392eb521245f45981b9b1f463ca4cf1d58))
+* **core:** 请求体上限可用 KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB 配置 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([7b54d29](https://github.com/BLTEL/kiro2api/commit/7b54d2968db2a29d052745325becd84cdeb522da))
+* **core:** 请求收完后客户端断开再出的故障按真实故障记录 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([90f7026](https://github.com/BLTEL/kiro2api/commit/90f7026ccd3a0d4dab59ce08457906ca66df7b0c))
+* **core:** 读请求体之前出的故障不再被当成客户端断开 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([d25ef18](https://github.com/BLTEL/kiro2api/commit/d25ef1848928f599cf0c09e52407b49fcc1efe29))
+* **core:** 路由里没接住的错误按协议回中性错误体 ([#1](https://github.com/BLTEL/kiro2api/issues/1)) ([1d78c43](https://github.com/BLTEL/kiro2api/commit/1d78c43d90ab33f7a8a78a865b7315c472d7fa9f))
+* **pool:** 上游已用低于基线时重新开始本期对账 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([c464df4](https://github.com/BLTEL/kiro2api/commit/c464df4eb4239161201e526ea4419f541190283f))
+* **pool:** 两次计入的超线至少隔 10 分钟，连着查额度不会凑满 3 次 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([7ad43eb](https://github.com/BLTEL/kiro2api/commit/7ad43eb2480fb67b125f7e8790082a516ff2498b))
+* **pool:** 同一份凭据导入两次时第二次报已存在，号池只留一个账号 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([5aa4fc8](https://github.com/BLTEL/kiro2api/commit/5aa4fc8e618397ac937ad9532a1858ac1ae54eab))
+* **pool:** 回滚后再升级不再把网关自己记的积分算成差额 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([ebf3c44](https://github.com/BLTEL/kiro2api/commit/ebf3c4496230196ed38c9d4294d7f888c3d2c19b))
+* **pool:** 导入不再把 AWS 的 tokenEndpoint 和 Identity Center 背后的 Okta / Entra 当成外部身份源 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([e37db3b](https://github.com/BLTEL/kiro2api/commit/e37db3b55cab48047521e299430d117e46d22eba))
+* **pool:** 导入查重也比 kiro-cli SQLite 里的当前 refresh token ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([c5bcff7](https://github.com/BLTEL/kiro2api/commit/c5bcff714ddb3773d3a77d614e6c5b18e93c94d7))
+* **pool:** 导入遇到不认识的 authMethod 照常收下，由 clientId / clientSecret 决定 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([a3e6ec9](https://github.com/BLTEL/kiro2api/commit/a3e6ec943059394667962d4920f499c94af4b339))
+* **pool:** 按内容选号不再把会话绑到那个号上 ([#2](https://github.com/BLTEL/kiro2api/issues/2)) ([e8f9bed](https://github.com/BLTEL/kiro2api/commit/e8f9bed195c0a96db3d8aeb0327cd29b16ab1497))
+* **pool:** 本期对账显示计费丢失笔数，提示差额可能偏大 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([f7ce509](https://github.com/BLTEL/kiro2api/commit/f7ce5091d915b055b3bddf3d02c4d491b83038a3))
+* **pool:** 管理页把重复导入单独计成已存在并列出账号名，设备码登录不再提示已添加 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([414a3cf](https://github.com/BLTEL/kiro2api/commit/414a3cf79a2ab5c8fa61887ffb04998b5199685b))
+* **pool:** 请求头会话键加 x-claude-code-agent-id 时映射成 subagent 会话 ([#2](https://github.com/BLTEL/kiro2api/issues/2)) ([7e22491](https://github.com/BLTEL/kiro2api/commit/7e22491ad1865c771c5b6373d64603738befcb9a))
+
+
+### Features
+
+* **core:** 不同客户端 Key 用同一个会话键时，上游也是两个会话 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([296e90c](https://github.com/BLTEL/kiro2api/commit/296e90c3526a214d41501bda3f1cc2b4ef131642))
+* **core:** 号池模式下可以用多个客户端 Key，各自记用量、超限回 402 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([c08fe61](https://github.com/BLTEL/kiro2api/commit/c08fe61636dffa4e8fa772f2b18f9e2d668687c0))
+* **core:** 插件可以在请求发上游之前审计并拒绝请求 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([77e46c3](https://github.com/BLTEL/kiro2api/commit/77e46c30f8b40e3a5f0abfd00f256bd1491b11d0))
+* **core:** 新增客户端 Key 文件存储，只存摘要不存明文 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([509ce52](https://github.com/BLTEL/kiro2api/commit/509ce52151024d76f30eec34ea58a669b6514553))
+* **plugin-api:** 插件可以注册请求前审计钩子 ([#5](https://github.com/BLTEL/kiro2api/issues/5)) ([00cd276](https://github.com/BLTEL/kiro2api/commit/00cd276561b15266d187dda6b7e4506b710d35e5))
+* **pool:** Claude 路由认 x-session-id 等请求头作为会话键 ([#2](https://github.com/BLTEL/kiro2api/issues/2)) ([6cc75fa](https://github.com/BLTEL/kiro2api/commit/6cc75fade702d0dfb4d01c072c113d9089e3d576))
+* **pool:** 导入把 idc / builder-id / iam 视为同一类，外部身份源和未知 authMethod 给明确报错 ([#6](https://github.com/BLTEL/kiro2api/issues/6)) ([143d6ba](https://github.com/BLTEL/kiro2api/commit/143d6ba652d9b4b6606e59533fde19eebe5042a6))
+* **pool:** 每个账号记本期积分并和上游已用对账 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([7594347](https://github.com/BLTEL/kiro2api/commit/759434768dd767237ad94928ebfbcdc6a36e956f))
+* **pool:** 没带会话标识的连续请求按缓存前缀留在同一个账号 ([#2](https://github.com/BLTEL/kiro2api/issues/2)) ([1c3b27e](https://github.com/BLTEL/kiro2api/commit/1c3b27e206ef3fe4fdcd24ba41b1d20b4d27d3bf))
+* **pool:** 管理页显示对账差额、号池可用积分和约可用小时 ([#3](https://github.com/BLTEL/kiro2api/issues/3)) ([6123721](https://github.com/BLTEL/kiro2api/commit/61237219955df454b92113e5b4063de18d4e580f))
+
 # [1.13.0](https://github.com/yupanzi/kiro2claude/compare/v1.12.0...v1.13.0) (2026-10-25)
 
 

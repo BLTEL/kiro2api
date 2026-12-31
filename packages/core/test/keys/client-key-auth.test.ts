@@ -65,6 +65,22 @@ describe('client key authentication', () => {
     expect(h.upstreamBodies).toHaveLength(billedRoutes().length * 2);
   });
 
+  it('refuses a resolved key without a usable id, as a backstop to the store validation', async () => {
+    h = await buildClientKeysApp();
+    const store = h.store;
+    if (!store) throw new Error('no store');
+    const { key, plaintext } = store.create({ name: 'a' });
+    // store 的校验挡在 load() 上,这里直接把 id 弄坏,确认鉴权自己也不放行
+    (key as { id: string }).id = '';
+    const [route] = billedRoutes();
+    if (!route) throw new Error('no route');
+    const res = await inject('POST', route.url, plaintext, route.payload);
+    expect(res.statusCode).toBe(401);
+    expect(res.json().error.type).toBe('authentication_error');
+    expect(h.upstreamBodies).toHaveLength(0);
+    expect(h.contexts.at(-1)?.clientKey).toBeUndefined();
+  });
+
   it('marks the request with the key id; the system key leaves it unset', async () => {
     h = await buildClientKeysApp();
     const { key, plaintext } = h.store?.create({ name: 'a' }) ?? {};

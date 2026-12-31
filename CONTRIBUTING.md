@@ -23,7 +23,7 @@ kiro2claude 是一个 **MIT 开源**项目,本仓库就是主开发仓——直�
 
 ### Pull Request
 
-1. fork + 从 `master` 建分支
+1. fork + 从 `main` 建分支
 2. 改动,并确保 `pnpm run check`、`pnpm -r typecheck`、`pnpm -r test`、`pnpm run lint:md` 全绿(pre-commit 钩子也会强制这四道)
 3. 提 PR;CI(`.github/workflows/ci.yml`)会在全 workspace 跑 lint + typecheck + test
 4. 维护者审阅、合并
@@ -76,7 +76,7 @@ commitlint 只卡标题 120 字符,正文长度靠惯例。
 
 ## 版本与发布
 
-版本发布**全自动**,由 [semantic-release](https://semantic-release.gitbook.io/) 驱动——维护者**无需**手动改版本号或打 tag。每次 push 到 `master`,`.github/workflows/release.yml` 会:
+版本发布**全自动**,由 [semantic-release](https://semantic-release.gitbook.io/) 驱动——维护者**无需**手动改版本号或打 tag。每次 push 到 `main`,`.github/workflows/release.yml` 会:
 
 1. 跑发布门禁(`check` + `typecheck` + `build` + `test` + 插件发现冒烟 `scripts/smoke-plugin-loader.mjs`,与 CI 同一套);
 2. semantic-release 分析自上次发布以来的 commit,按 [Conventional Commits](https://www.conventionalcommits.org/) 决定版本号:

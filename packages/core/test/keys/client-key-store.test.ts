@@ -124,6 +124,89 @@ describe('ClientKeyStore', () => {
     expect(() => loaded()).toThrow(/keys/);
   });
 
+  describe('load rejects a malformed record rather than skipping it', () => {
+    /** A valid record; each case below breaks one field of it. */
+    const valid = (over: Record<string, unknown> = {}) => ({
+      id: 'abcd1234',
+      name: 'a',
+      keySha256: sha256('sk-a'),
+      prefix: 'sk-a',
+      enabled: true,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      usage: { credits: 0, ok: {}, failed: {} },
+      ...over,
+    });
+    const write = (keys: unknown[], version: unknown = 1) =>
+      fs.writeFileSync(file, JSON.stringify({ version, keys }));
+
+    const CASES: [string, unknown[], RegExp][] = [
+      ['id missing', [valid({ id: undefined })], /keys\[0\].*\bid\b/],
+      ['id empty', [valid({ id: '  ' })], /keys\[0\].*\bid\b/],
+      ['id not a string', [valid({ id: 12 })], /keys\[0\].*\bid\b/],
+      [
+        'id duplicated',
+        [valid(), valid({ name: 'b', keySha256: sha256('sk-b') })],
+        /keys\[1\].*id/,
+      ],
+      ['keySha256 not hex', [valid({ keySha256: 'nope' })], /keys\[0\].*keySha256/],
+      ['keySha256 too short', [valid({ keySha256: 'ab'.repeat(16) })], /keys\[0\].*keySha256/],
+      ['keySha256 missing', [valid({ keySha256: undefined })], /keys\[0\].*keySha256/],
+      ['enabled a string', [valid({ enabled: 'false' })], /keys\[0\].*enabled/],
+      ['enabled missing', [valid({ enabled: undefined })], /keys\[0\].*enabled/],
+      ['creditLimit a string', [valid({ creditLimit: '100' })], /keys\[0\].*creditLimit/],
+      ['creditLimit negative', [valid({ creditLimit: -1 })], /keys\[0\].*creditLimit/],
+      ['creditLimit not finite', [valid({ creditLimit: null })], /keys\[0\].*creditLimit/],
+      ['name not a string', [valid({ name: 7 })], /keys\[0\].*name/],
+      ['credits a string', [valid({ usage: { credits: '9' } })], /keys\[0\].*credits/],
+      [
+        'a bucket count is not a number',
+        [valid({ usage: { credits: 1, ok: { requests: '2' } } })],
+        /keys\[0\].*requests/,
+      ],
+      ['a key is not an object', ['nope'], /keys\[0\]/],
+    ];
+
+    for (const [what, keys, message] of CASES) {
+      it(what, () => {
+        write(keys);
+        expect(() => loaded()).toThrow(message);
+      });
+    }
+
+    it('names the file and never the key material', () => {
+      write([valid({ enabled: 'false' })]);
+      let thrown: unknown;
+      try {
+        loaded();
+      } catch (e) {
+        thrown = e;
+      }
+      const text = String(thrown);
+      expect(text).toContain(file);
+      expect(text).not.toContain(sha256('sk-a'));
+      expect(text).not.toContain('sk-a');
+    });
+
+    it('a record with every field right, and no limit, still loads', () => {
+      write([
+        valid({ creditLimit: undefined }),
+        valid({ id: 'beef0001', keySha256: sha256('sk-b') }),
+      ]);
+      const store = loaded();
+      expect(store.list().map((k) => k.id)).toEqual(['abcd1234', 'beef0001']);
+      expect(store.resolve('sk-b')?.id).toBe('beef0001');
+    });
+  });
+
+  it('refuses a file version it does not know and names the one it supports', () => {
+    fs.writeFileSync(file, JSON.stringify({ version: 2, keys: [] }));
+    expect(() => loaded()).toThrow(/version.*\b2\b|\b2\b.*version/);
+    expect(() => loaded()).toThrow(/\b1\b/);
+    // 没有 version 的文件按 1 读(此前的版本写过这种)
+    fs.writeFileSync(file, JSON.stringify({ keys: [] }));
+    expect(loaded().list()).toEqual([]);
+  });
+
   it('adds credits and splits calls and tokens into ok / failed', () => {
     const store = loaded();
     const { key } = store.create({ name: 'a' });

@@ -253,12 +253,21 @@ export async function registerAdminRoutes(
           } catch (e) {
             return fail(reply, 400, e);
           }
+          // `results`: accounts added (verified or not); `duplicates`: refused, already in the pool.
           const results = [];
+          const duplicates: { id: string; name: string }[] = [];
           for (const account of parsed.accounts) {
-            results.push(await pool.addAccount(account));
+            const result = await pool.addAccount(account);
+            if (result.duplicate) {
+              duplicates.push({ id: result.id, name: pool.nameOf(result.id) ?? result.id });
+            } else {
+              results.push(result);
+            }
           }
-          if (results.length === 0) return fail(reply, 400, parsed.errors.join('; '));
-          return { results, errors: parsed.errors };
+          if (results.length === 0 && duplicates.length === 0) {
+            return fail(reply, 400, parsed.errors.join('; '));
+          }
+          return { results, duplicates, errors: parsed.errors };
         },
       );
 

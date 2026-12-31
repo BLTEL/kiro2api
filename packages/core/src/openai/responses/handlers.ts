@@ -11,6 +11,7 @@ import {
   ConversionError,
   type ConversionResult,
   convertRequest,
+  mapModel,
   reasoningLogFields,
   responseThinkingEnabled,
   toKiroRequest,
@@ -22,6 +23,7 @@ import { buildToolTextRegistry } from '../../claude/tool-call-text.js';
 import type { MessagesRequest } from '../../claude/types.js';
 import { serializeKiroRequest } from '../../kiro/model/requests/kiro.js';
 import { getLogger } from '../../shared/logger.js';
+import { auditRequest } from '../../shared/request-audit.js';
 import { getRequestContext } from '../../shared/request-context.js';
 import { noteRequestLog } from '../../shared/request-log.js';
 import { countAllTokens } from '../../token.js';
@@ -110,6 +112,21 @@ export function createPostResponses(deps: PostMessagesDeps) {
         ? { reasoning_dropped: reasoningReplay.dropped }
         : {}),
     });
+
+    // 插件请求前审计:转成 Messages 形状之后、流式 / 非流式分流之前(见 claude/handlers.ts 同一处)。
+    const rejection = await auditRequest(deps.hookBus, {
+      endpoint: 'responses',
+      model: oaiReq.model,
+      upstreamModel: mapModel(payload.model),
+      stream,
+      messages: payload.messages,
+    });
+    if (rejection) {
+      reply
+        .status(rejection.status)
+        .send(createOpenAiError(rejection.message, 'invalid_request_error'));
+      return;
+    }
 
     const provider = deps.kiroProvider;
 
