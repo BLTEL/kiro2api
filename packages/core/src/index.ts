@@ -36,6 +36,7 @@ import { entryFromDraft, RequestLogStore } from './request-log/store.js';
 import { requestLogUsage } from './request-log/usage.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerClaudeRoutes } from './routes/claude.js';
+import { gatewayErrorHandler } from './routes/error-handler.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerKiroRoutes } from './routes/kiro.js';
 import { registerOpenAiRoutes } from './routes/openai.js';
@@ -367,6 +368,11 @@ async function main(): Promise<void> {
     forceCloseConnections: 'idle',
     disableRequestLogging: true,
   });
+
+  // 6.1. 全局错误处理器:handler 没接住的异常 / 请求体解析失败 / 请求体超限,按路由前缀出
+  // Claude 或 OpenAI 错误体,文案中性、不带 err.message。必须在任何 app.register 之前设:
+  // 每条路由在定义时记下当时的处理器,之后再设对已定义的路由不生效。见 routes/error-handler.ts 头注释。
+  app.setErrorHandler(gatewayErrorHandler);
 
   // 6.5. 请求级上下文 hook：生成 reqId、包裹 AsyncLocalStorage、记录请求完成日志
   app.addHook('onRequest', (request, reply, done) => {
