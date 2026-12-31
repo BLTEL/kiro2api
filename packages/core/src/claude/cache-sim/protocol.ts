@@ -166,8 +166,12 @@ export const MIN_CACHEABLE_TOKENS: ReadonlyMap<string, number> = new Map([
   ['claude-opus-5-5', 512],
 ]);
 
+/** {@link MIN_CACHEABLE_TOKENS} key of an upstream model id (`mapModel` output, dot-form). */
+export function cacheThresholdKey(upstreamModel: string): string {
+  return upstreamModel.replace(/(?<=\w)\.(?=\w)/g, '-');
+}
+
 /** Minimum cacheable prefix of an upstream model id (`mapModel` output, dot-form). */
 export function minCacheableTokens(upstreamModel: string): number {
-  const key = upstreamModel.replace(/(?<=\w)\.(?=\w)/g, '-');
-  return MIN_CACHEABLE_TOKENS.get(key) ?? DEFAULT_MIN_CACHEABLE_TOKENS;
+  return MIN_CACHEABLE_TOKENS.get(cacheThresholdKey(upstreamModel)) ?? DEFAULT_MIN_CACHEABLE_TOKENS;
 }
