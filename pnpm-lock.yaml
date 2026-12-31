@@ -172,6 +172,25 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.6.1)(tsx@4.23.0)
 
+  packages/plugin-security-audit:
+    dependencies:
+      '@kiro2claude/plugin-api':
+        specifier: workspace:*
+        version: link:../plugin-api
+    devDependencies:
+      '@types/node':
+        specifier: ^22.19.17
+        version: 22.20.1
+      fastify:
+        specifier: ^5.8.5
+        version: 5.10.0
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@22.20.1)(jiti@2.6.1)(tsx@4.23.0)
+
 packages:
 
   '@babel/code-frame@7.29.7':

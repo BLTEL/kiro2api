@@ -138,7 +138,11 @@
       }
     },
     {
-      "includes": ["packages/plugin-derived/**/*.ts", "packages/plugin-metering/**/*.ts"],
+      "includes": [
+        "packages/plugin-derived/**/*.ts",
+        "packages/plugin-metering/**/*.ts",
+        "packages/plugin-security-audit/**/*.ts"
+      ],
       "linter": {
         "rules": {
           "style": {
