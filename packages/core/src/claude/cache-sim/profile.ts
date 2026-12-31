@@ -29,8 +29,9 @@
  *
  * `breakpoints` are the positions a successful request may write, ascending:
  *   1. the request's markers, validated by `protocol.ts`; an invalid set skips the request;
- *   2. n-1: a breakpoint on the last message moves to the last position before that message, so
- *      this turn's new input stays `input`; with a single message it is dropped;
+ *   2. n-1: a breakpoint on the last message that has blocks moves to the last position before
+ *      that message, so this turn's new input stays `input`; when no earlier message has blocks
+ *      it is dropped;
  *   3. merged per position, the longer TTL winning;
  *   4. dropped where the cumulative tokens are below the model's minimum.
  * Lookups (`findCacheHit`) walk back from the same positions, so a read never reaches into the
@@ -401,7 +402,9 @@ export function buildCacheSimProfile(body: unknown): CacheSimPlan {
   });
 
   const minimum = minCacheableTokens(model);
-  const lastMessage = (body.messages as unknown[]).length - 1;
+  // The last message with content: a trailing message without blocks (an effort-only
+  // `role: "system"` message) adds nothing to the prompt and must not shield this turn's input.
+  const lastMessage = positions.findLast((p) => p.kind === 'block')?.messageIndex;
   const firstOfLast = positions.findIndex(
     (p) => p.kind === 'block' && p.messageIndex === lastMessage,
   );

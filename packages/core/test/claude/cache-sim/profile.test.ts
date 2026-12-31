@@ -271,6 +271,20 @@ describe('验收 4:断点落在最后一条消息上 → 降到 n-1;只有一条
     expect(short.positions[0]?.cumulativeTokens).toBeLessThan(short.minCacheableTokens);
     expect(short.breakpoints).toEqual([]);
   });
+
+  /** Anthropic 允许的 effort-only 中途 system 消息:没有任何 block。 */
+  const effortOnly = { role: 'system', content: [], output_config: { effort: 'low' } };
+
+  it('末尾是没有 block 的消息时,按最后一条有 block 的消息做 n-1', () => {
+    const profile = profileOf(body([...threeTurns(marker()), effortOnly]));
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 1), ttl: '5m' }]);
+    expect(cacheSplit(profile, undefined).inputTokens).toBeGreaterThan(0);
+  });
+
+  it('末尾是没有 block 的消息、有 block 的只有一条时,不写', () => {
+    const one = [{ role: 'user', content: [text(LONG, marker())] }, effortOnly];
+    expect(profileOf(body(one)).breakpoints).toEqual([]);
+  });
 });
 
 describe('验收 5:不合法的断点组合 → 不模拟,不抛错', () => {
