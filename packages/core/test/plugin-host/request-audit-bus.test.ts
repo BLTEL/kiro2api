@@ -71,7 +71,7 @@ describe('HookBus.runRequestAudit', () => {
     });
     bus.registerRequestAudit('second', async () => {
       order.push('second');
-      return reject(403, 'keyword');
+      return reject(451, 'keyword');
     });
     const third = vi.fn(() => {
       order.push('third');
@@ -86,7 +86,7 @@ describe('HookBus.runRequestAudit', () => {
       allowLabels: ['observe:hit'],
       rejection: {
         plugin: 'second',
-        status: 403,
+        status: 451,
         message: 'This request cannot be processed.',
         label: 'keyword',
       },
@@ -106,8 +106,10 @@ describe('HookBus.runRequestAudit', () => {
     [Number.NaN, 400],
     [403.5, 400],
     [400, 400],
-    [401, 401],
-    [403, 403],
+    // 401 / 403 read as "key revoked" to clients, and a billing relay in front of the
+    // gateway drops the account on 403 — never the gateway's own refusal.
+    [401, 400],
+    [403, 400],
     [413, 413],
     [451, 451],
     [499, 499],
@@ -122,7 +124,7 @@ describe('HookBus.runRequestAudit', () => {
     const bus = new HookBus();
     bus.registerRequestAudit(
       'js-plugin',
-      () => ({ action: 'reject', status: '403', message: 'no', label: 'x' }) as never,
+      () => ({ action: 'reject', status: '413', message: 'no', label: 'x' }) as never,
     );
     const outcome = await bus.runRequestAudit(() => EVENT);
     expect(outcome?.rejection?.status).toBe(400);

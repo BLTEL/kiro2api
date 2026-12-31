@@ -202,10 +202,10 @@ describe('request audit: a reject never reaches the upstream', () => {
       for (const stream of [false, true]) {
         const url = urlOf(ep.protocol, ep.path, mirror);
         it(`${ep.name} ${url} stream=${stream}: configured 4xx in the endpoint's protocol`, async () => {
-          const h = await build(rejectWith(403));
+          const h = await build(rejectWith(451));
           const res = await post(h, url, ep.body(stream));
 
-          expect(res.statusCode).toBe(403);
+          expect(res.statusCode).toBe(451);
           expect(res.headers['content-type']).toMatch(/^application\/json/);
           const body = res.json() as { error: Record<string, unknown> };
           if (ep.protocol === 'claude') {
@@ -229,8 +229,8 @@ describe('request audit: a reject never reaches the upstream', () => {
     }
   }
 
-  it('a 429 or 500 from the plugin goes out as 400', async () => {
-    for (const status of [429, 500]) {
+  it('a 401, 403, 429 or 500 from the plugin goes out as 400', async () => {
+    for (const status of [401, 403, 429, 500]) {
       const h = await build(rejectWith(status));
       const res = await post(h, '/claude/v1/messages', ENDPOINTS[0]!.body(true));
       expect(res.statusCode).toBe(400);
@@ -271,9 +271,9 @@ describe('request audit: a reject never reaches the upstream', () => {
     vi.spyOn(logger, 'child').mockReturnValue(logger as never);
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     const error = vi.spyOn(logger, 'error').mockImplementation(() => undefined);
-    const h = await build(rejectWith(403));
+    const h = await build(rejectWith(451));
     const res = await post(h, '/claude/v1/messages', ENDPOINTS[0]!.body(false), 'rej00001');
-    expect(res.statusCode).toBe(403);
+    expect(res.statusCode).toBe(451);
 
     await vi.waitFor(() => expect(h.drafts).toHaveLength(1));
     const draft = h.drafts[0]!;
@@ -288,7 +288,7 @@ describe('request audit: a reject never reaches the upstream', () => {
       .map((c) => c[0] as Record<string, unknown>)
       .filter((o) => o.msg === 'request rejected by audit hook');
     expect(rejectLines).toEqual([
-      expect.objectContaining({ plugin: PLUGIN, audit_label: LABEL, status: 403 }),
+      expect.objectContaining({ plugin: PLUGIN, audit_label: LABEL, status: 451 }),
     ]);
     // 日志只记结论,不记用户原文。
     expect(JSON.stringify(warn.mock.calls)).not.toContain(USER_TEXT);

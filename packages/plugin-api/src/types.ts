@@ -171,8 +171,10 @@ export type RequestAuditDecision =
   | {
       readonly action: 'reject';
       /**
-       * HTTP status of the error response. Anything outside 400–499, and 408 /
-       * 409 / 429 (statuses SDKs retry automatically), is sent as 400.
+       * HTTP status of the error response. Sent as 400 unless it is a 4xx other
+       * than 401, 403, 408, 409 and 429: clients read 401 / 403 as a revoked API
+       * key (and a billing relay in front of the gateway drops the account on
+       * 403), and SDKs retry 408 / 409 / 429 on their own.
        */
       readonly status: number;
       /**

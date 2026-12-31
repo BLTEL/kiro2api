@@ -52,10 +52,16 @@ const MAX_LABEL_LENGTH = 64;
 const MAX_AUDIT_VALUE_LENGTH = 200;
 
 /**
- * Statuses SDKs retry on their own: rejecting with one of them would turn one refusal
- * into a retry loop against the same audit.
+ * 4xx statuses an audit must not send, because of what they mean to everything in front
+ * of the gateway:
+ *   - 401 / 403: clients read them as "the API key is gone" and stop retrying with it;
+ *     a billing relay in front of the gateway additionally drops the gateway account
+ *     out of rotation on 403. A refused request is neither.
+ *   - 408 / 409 / 429: SDKs retry them on their own, turning one refusal into a loop
+ *     against an audit that will refuse again.
+ * They all become 400.
  */
-const RETRIED_4XX: ReadonlySet<number> = new Set([408, 409, 429]);
+const FORBIDDEN_4XX: ReadonlySet<number> = new Set([401, 403, 408, 409, 429]);
 
 export interface RequestAuditRejection {
   readonly plugin: string;
@@ -75,10 +81,10 @@ export interface RequestAuditRunner {
   runRequestAudit(buildEvent: () => RequestAuditEvent): Promise<RequestAuditOutcome | undefined>;
 }
 
-/** Any status outside 400–499, and the retried 408 / 409 / 429, becomes 400. */
+/** Any status outside 400–499, and every `FORBIDDEN_4XX` one, becomes 400. */
 export function normalizeRejectStatus(status: unknown): number {
   if (typeof status !== 'number' || !Number.isInteger(status)) return 400;
-  if (status < 400 || status > 499 || RETRIED_4XX.has(status)) return 400;
+  if (status < 400 || status > 499 || FORBIDDEN_4XX.has(status)) return 400;
   return status;
 }
 
