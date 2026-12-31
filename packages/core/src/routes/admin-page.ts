@@ -379,7 +379,7 @@ a { color: var(--accent); }
           <tbody id="rows"></tbody>
         </table>
       </div>
-      <p class="hint">本期对账：我方 = 本期网关记到这个号上的 credits，上游 = 上次查额度时上游报的已用（月度加赠送），基线 = 开始对账时上游已有的用量（纳入号池或上游进入新周期时）。差额 = 上游 − 我方 − 基线，按上次查额度时算。差额连续 3 次查额度都不小于 30 和我方本期 10% 中较大的那个，就标「他处在用」，说明这个号可能在别处也在用；差额回落后自动去掉。只提示，不会停用账号。</p>
+      <p class="hint">本期对账：我方 = 本期网关记到这个号上的 credits，上游 = 上次查额度时上游报的已用（月度加赠送），基线 = 开始对账时上游已有的用量（纳入号池或上游进入新周期时）。差额 = 上游 − 我方 − 基线，按上次查额度时算。差额连续 3 次查额度都不小于 30 和我方本期 10% 中较大的那个，就标「他处在用」，说明这个号可能在别处也在用；差额回落后自动去掉。只提示，不会停用账号。计费丢失 = 本期请求日志里上游已经扣费、网关却没收到计费帧没能记账的请求笔数（多半是客户端中途断开），这些请求会让差额偏大；没开请求日志时不显示。</p>
     </section>
     </div>
   </div>
@@ -440,13 +440,15 @@ a { color: var(--accent); }
   }
   function auditCell(a) {
     var u = a.audit;
+    var lost = (creditById[a.id] || {}).meteringLost;
     if (!u || u.baseline == null) return '<span class="sub" title="查到一次额度后开始对账">未开始</span>';
     var c = u.lastCheck || {};
     var gap = c.gap == null ? '-' : (c.gap > 0 ? '+' : '') + fmtNum(c.gap);
     var tip = '上次查额度时：上游 ' + fmtNum(c.upstream) + ' − 我方 ' + fmtNum(c.ours) + ' − 基线 ' + fmtNum(u.baseline) + ' = ' + gap;
     return '<div title="' + esc(tip) + '">我方 ' + fmtNum(u.periodCredits) + ' · 上游 ' + fmtNum(c.upstream) + '</div>'
       + '<div class="sub">基线 ' + fmtNum(u.baseline) + ' · 差额 ' + gap
-      + (!u.usedElsewhere && u.strikes > 0 ? '，连续 ' + u.strikes + '/3 次超线' : '') + '</div>'
+      + (!u.usedElsewhere && u.strikes > 0 ? '，连续 ' + u.strikes + '/3 次超线' : '')
+      + (lost != null ? ' · <span title="本期上游已扣费、网关没能记账的请求，会让差额偏大">计费丢失 ' + lost + ' 笔</span>' : '') + '</div>'
       + (u.usedElsewhere ? '<span class="chip cooling" title="差额连续 3 次超线，这个号可能在别处也在用">他处在用</span>' : '');
   }
 
@@ -514,6 +516,7 @@ a { color: var(--accent); }
     }).join('');
   }
   var accountsById = {};
+  var creditById = {};
 
   function render(accounts) {
     accountsById = {};
@@ -611,6 +614,8 @@ a { color: var(--accent); }
         + '</span>'
         + '<span class="stat" title="启用账号按上次查额度剩下的月度加赠送积分，减去查询后已用。约可用 = 可用积分 ÷ 最近 24 小时平均每小时用量；24 小时内没有用量时显示 —">可用积分 <b>' + fmtNum(s.credit.left) + '</b>，约可用 <b>' + fmtHours(s.credit.hoursLeft) + '</b></span>'
         + (s.credit.usedElsewhere > 0 ? '<span class="stat">他处在用 <b style="color:var(--warn)">' + s.credit.usedElsewhere + '</b></span>' : '');
+      creditById = {};
+      (s.credit.accounts || []).forEach(function (c) { creditById[c.id] = c; });
       render(r[1].accounts);
     }).catch(function (e) { if (e.message !== 'unauthorized') setMsg('加载失败：' + e.message); });
   }

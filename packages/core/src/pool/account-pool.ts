@@ -228,6 +228,7 @@ export function auditCredits(
       baseline: upstream,
       creditsAtStart: credits,
       ...(quota.resetsAt !== undefined ? { resetsAt: quota.resetsAt } : {}),
+      startedAt: at,
     };
     audit.lastCheck = { upstream, ours: 0, gap: 0, at };
     audit.strikes = 0;
@@ -255,6 +256,7 @@ export interface AuditView {
   periodCredits: number;
   baseline?: number;
   periodResetsAt?: string;
+  periodStartedAt?: string;
   lastCheck?: CreditAudit['lastCheck'];
   strikes: number;
   usedElsewhere: boolean;
@@ -267,6 +269,7 @@ function auditView(account: StoredAccount): AuditView {
     periodCredits: period ? account.stats.credits - period.creditsAtStart : 0,
     baseline: period?.baseline,
     periodResetsAt: period?.resetsAt,
+    periodStartedAt: period?.startedAt,
     lastCheck: audit.lastCheck,
     strikes: audit.strikes,
     usedElsewhere: audit.usedElsewhere,

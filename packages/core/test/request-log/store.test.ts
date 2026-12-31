@@ -282,6 +282,19 @@ describe('RequestLogStore', () => {
     expect(store.creditsSince(5_000)).toBe(0);
   });
 
+  it('meteringLostSince counts the rows of one account with lost metering since the cutoff', () => {
+    expect(store.meteringLostSince('acc1', 0)).toBe(0);
+    store.insert(entry({ ts: 1_000, meteringLost: true }));
+    store.insert(entry({ ts: 2_000, meteringLost: true }));
+    store.insert(entry({ ts: 3_000, meteringLost: false }));
+    store.insert(entry({ ts: 4_000, meteringLost: true, accountId: 'other' }));
+    store.insert(entry({ ts: 5_000, meteringLost: true }));
+    expect(store.meteringLostSince('acc1', 2_000)).toBe(2);
+    expect(store.meteringLostSince('acc1', 0)).toBe(3);
+    expect(store.meteringLostSince('other', 0)).toBe(1);
+    expect(store.meteringLostSince('acc1', 6_000)).toBe(0);
+  });
+
   it('prune removes rows older than the cutoff', () => {
     store.insert(entry({ ts: 1_000 }));
     store.insert(entry({ ts: 5_000 }));

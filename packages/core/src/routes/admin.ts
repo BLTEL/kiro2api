@@ -105,7 +105,9 @@ const DAY_MS = 86_400_000;
  * The pool's credit picture for `/status`: per account our count this period against the
  * upstream one (`auditCredits` in account-pool.ts), and how long the credits left last at
  * the last 24 hours' rate (request log). `used24h` / `hoursLeft` are left out when unknown:
- * no request log, or no credits used in 24 hours (no rate to divide by).
+ * no request log, or no credits used in 24 hours (no rate to divide by). `meteringLost` =
+ * requests this period whose billing the gateway could not record; they inflate the gap. Left
+ * out without a request log or before the account's period started.
  */
 function creditStatus(accounts: AccountView[], left: number, log: RequestLogStore | undefined) {
   const used24h = log?.creditsSince(Date.now() - DAY_MS);
@@ -115,16 +117,21 @@ function creditStatus(accounts: AccountView[], left: number, log: RequestLogStor
     used24h,
     hoursLeft,
     usedElsewhere: accounts.filter((a) => a.audit.usedElsewhere).length,
-    accounts: accounts.map((a) => ({
-      id: a.id,
-      name: a.name,
-      periodCredits: a.audit.periodCredits,
-      upstreamUsed: a.audit.lastCheck?.upstream,
-      baseline: a.audit.baseline,
-      gap: a.audit.lastCheck?.gap,
-      strikes: a.audit.strikes,
-      usedElsewhere: a.audit.usedElsewhere,
-    })),
+    accounts: accounts.map((a) => {
+      const since = Date.parse(a.audit.periodStartedAt ?? '');
+      return {
+        id: a.id,
+        name: a.name,
+        periodCredits: a.audit.periodCredits,
+        upstreamUsed: a.audit.lastCheck?.upstream,
+        baseline: a.audit.baseline,
+        gap: a.audit.lastCheck?.gap,
+        strikes: a.audit.strikes,
+        usedElsewhere: a.audit.usedElsewhere,
+        meteringLost:
+          log && Number.isFinite(since) ? log.meteringLostSince(a.id, since) : undefined,
+      };
+    }),
   };
 }
 

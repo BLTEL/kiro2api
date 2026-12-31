@@ -54,15 +54,22 @@ function usage(current: number, limit: number): UsageLimitsResponse {
 }
 
 /**
- * Stand-in for the SQLite request log (its own query is covered in request-log/store.test.ts):
- * rows are (start time, credits), `creditsSince` sums the ones at or after the cutoff.
+ * Stand-in for the SQLite request log (its own queries are covered in request-log/store.test.ts):
+ * rows are (start time, credits), `creditsSince` sums the ones at or after the cutoff; `lost`
+ * are (account, start time) of requests whose metering was lost.
  */
-function fakeLog(rows: [ts: number, credits: number][]) {
+function fakeLog(
+  rows: [ts: number, credits: number][],
+  lost: [account: string, ts: number][] = [],
+) {
   const cutoffs: number[] = [];
   const store = {
     creditsSince(since: number): number {
       cutoffs.push(since);
       return rows.filter(([ts]) => ts >= since).reduce((sum, [, c]) => sum + c, 0);
+    },
+    meteringLostSince(account: string, since: number): number {
+      return lost.filter(([a, ts]) => a === account && ts >= since).length;
     },
   };
   return { store: store as unknown as RequestLogStore, cutoffs };
@@ -142,9 +149,37 @@ describe('GET /admin/api/status: credit audit and credits left', () => {
         gap: 40,
         strikes: 3,
         usedElsewhere: true,
+        meteringLost: 0,
       },
       { id: 'b', name: 'name-b', periodCredits: 0, strikes: 0, usedElsewhere: false },
     ]);
+  });
+
+  it('counts the requests with lost metering of each account since its period started', async () => {
+    const pool = makePool(['a', 'b']);
+    vi.mocked(SingleTokenManager.prototype.getUsageLimits).mockResolvedValue(usage(100, 1000));
+    const before = Date.now();
+    await pool.refreshQuota('a'); // b never queried: its period has not started
+    const log = fakeLog(
+      [],
+      [
+        ['a', before - HOUR], // before the period started
+        ['a', Date.now() + 1],
+        ['a', Date.now() + 2],
+        ['b', Date.now() + 1],
+      ],
+    );
+    const s = await status(await build(pool, log.store));
+    const byId = Object.fromEntries(
+      s.credit.accounts.map((x: { id: string }) => [x.id, x]),
+    ) as Record<string, { meteringLost?: number }>;
+    expect(byId.a?.meteringLost).toBe(2);
+    expect(byId.b).not.toHaveProperty('meteringLost');
+
+    // Without a request log the count is unknown and left out.
+    await app?.close();
+    const off = await status(await build(pool));
+    expect(off.credit.accounts[0]).not.toHaveProperty('meteringLost');
   });
 
   it('no request in the last 24 h: credits left are known, hours left are not (no division by 0)', async () => {
@@ -196,6 +231,8 @@ describe('GET /admin: the page shows the audit', () => {
     const html = res.body;
     expect(html).toContain('<th>本期对账</th>');
     expect(html).toContain('他处在用');
+    expect(html).toContain('计费丢失');
+    expect(html).toContain('会让差额偏大');
     expect(html).toContain('可用积分');
     expect(html).toContain('约可用');
     expect(html).toContain("'—'");

@@ -55,6 +55,8 @@ export interface AuditPeriod {
   creditsAtStart: number;
   /** `quota.resetsAt` of the period; absent when the upstream gave none. */
   resetsAt?: string;
+  /** When counting started (ISO); the request log's lost-metering rows are counted from here. */
+  startedAt: string;
 }
 
 /**
