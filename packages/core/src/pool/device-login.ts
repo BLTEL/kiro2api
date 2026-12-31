@@ -206,6 +206,7 @@ export class DeviceLoginManager {
           apiRegion: profile?.apiRegion,
         },
       });
+      if (result.duplicate) return this.#finish(s, 'failed', result.error);
       s.accountId = result.id;
       if (result.verified) this.#finish(s, 'success');
       else this.#finish(s, 'failed', `account added but verification failed: ${result.error}`);

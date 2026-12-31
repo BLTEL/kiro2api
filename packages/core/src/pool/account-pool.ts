@@ -1008,16 +1008,19 @@ export class AccountPool implements TokenSource {
    *
    * A refresh token some account already holds (disabled and kiro-cli accounts included) is
    * refused: two accounts refreshing one token invalidate each other. Nothing is added; the
-   * result carries the holder's id and names it. The check runs before the first `await`, so
-   * two imports of one token at the same time cannot both pass it.
+   * result is `duplicate`, carries the holder's id and names it. The check runs before the
+   * first `await`, so two imports of one token at the same time cannot both pass it.
    */
-  async addAccount(input: NewAccount): Promise<{ id: string; verified: boolean; error?: string }> {
+  async addAccount(
+    input: NewAccount,
+  ): Promise<{ id: string; verified: boolean; duplicate?: true; error?: string }> {
     const holder = this.#holderOf(input.credentials.refreshToken);
     if (holder) {
       return {
         id: holder.account.id,
         verified: false,
-        error: `凭据已存在：账号「${holder.account.name}」用的是同一个 refresh token，未重复添加`,
+        duplicate: true,
+        error: `credential already exists in account "${holder.account.name}" (same refresh token); not added`,
       };
     }
     const id = newAccountId();
@@ -1051,7 +1054,11 @@ export class AccountPool implements TokenSource {
       await this.refreshAccount(id);
       return { id, verified: true };
     } catch {
-      return { id, verified: false, error: '账号已保存，额度查询失败，请稍后重试查额度' };
+      return {
+        id,
+        verified: false,
+        error: 'account saved, but the quota query failed; query its quota again later',
+      };
     }
   }
 

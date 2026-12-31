@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import axios from 'axios';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
@@ -8,7 +9,7 @@ import { SingleTokenManager } from '../../src/kiro/token-manager.js';
 import type { Config } from '../../src/model/config.js';
 import { AccountPool } from '../../src/pool/account-pool.js';
 import { AccountStore } from '../../src/pool/account-store.js';
-import type { DeviceLoginManager } from '../../src/pool/device-login.js';
+import { DeviceLoginManager } from '../../src/pool/device-login.js';
 import type { EgressRegistry } from '../../src/pool/egress-registry.js';
 import { registerAdminRoutes } from '../../src/routes/admin.js';
 
@@ -44,6 +45,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -73,7 +75,8 @@ describe('AccountPool.addAccount: a refresh token already in the pool', () => {
     expect(again).toEqual({
       id: first.id,
       verified: false,
-      error: expect.stringMatching(/已存在.*「first」/),
+      duplicate: true,
+      error: expect.stringMatching(/already exists in account "first"/),
     });
     expect(again.error).not.toContain(REFRESH);
     expect(pool.list().map((a) => a.name)).toEqual(['first']);
@@ -89,7 +92,7 @@ describe('AccountPool.addAccount: a refresh token already in the pool', () => {
     });
     pool.update(id, { enabled: false });
     const again = await pool.addAccount({ source: 'import', credentials: credentials() });
-    expect(again.error).toMatch(/已存在.*「off」/);
+    expect(again.error).toMatch(/already exists in account "off"/);
     expect(pool.list()).toHaveLength(1);
   });
 
@@ -102,7 +105,7 @@ describe('AccountPool.addAccount: a refresh token already in the pool', () => {
       source: 'import',
       credentials: credentials('cli-refresh'),
     });
-    expect(again.error).toMatch(/已存在.*「kiro-cli \(SQLite\)」/);
+    expect(again.error).toMatch(/already exists in account "kiro-cli \(SQLite\)"/);
     expect(pool.list()).toHaveLength(1);
   });
 
@@ -152,23 +155,24 @@ describe('POST /admin/api/accounts/import: the same credential twice', () => {
     });
   }
 
-  it('the second import says it already exists and the pool keeps one account', async () => {
+  it('the second import counts it as already there, not as imported', async () => {
     const text = JSON.stringify(credentials());
     const first = (await importText(text, 'first')).json();
-    expect(first.results).toEqual([{ id: expect.any(String), verified: true }]);
-
     const res = await importText(text, 'second');
     expect(res.statusCode).toBe(200);
-    expect(res.json().results).toEqual([
-      {
-        id: first.results[0].id,
-        verified: false,
-        error: expect.stringMatching(/已存在.*「first」/),
-      },
-    ]);
+    expect(res.json()).toEqual({
+      results: [],
+      duplicates: [{ id: first.results[0].id, name: 'first' }],
+      errors: [],
+    });
     expect(res.body).not.toContain(REFRESH);
     expect(pool.list().map((a) => a.name)).toEqual(['first']);
     expect(savedNames()).toEqual(['first']);
+    expect(first).toEqual({
+      results: [{ id: expect.any(String), verified: true }],
+      duplicates: [],
+      errors: [],
+    });
   });
 
   it('two entries of one paste with the same token add one account', async () => {
@@ -176,10 +180,45 @@ describe('POST /admin/api/accounts/import: the same credential twice', () => {
       { ...credentials(), name: 'one' },
       { ...credentials(), name: 'two' },
     ]);
-    const { results } = (await importText(text)).json();
-    expect(results).toHaveLength(2);
-    expect(results[0].verified).toBe(true);
-    expect(results[1].error).toMatch(/已存在.*「one」/);
+    const body = (await importText(text)).json();
+    expect(body.results).toEqual([{ id: expect.any(String), verified: true }]);
+    expect(body.duplicates).toEqual([{ id: body.results[0].id, name: 'one' }]);
     expect(pool.list().map((a) => a.name)).toEqual(['one']);
+  });
+});
+
+describe('device login that yields a refresh token already in the pool', () => {
+  it('fails as already there, not as an added account', async () => {
+    const pool = new AccountPool(config, store);
+    await pool.addAccount({ name: 'first', source: 'import', credentials: credentials() });
+    // The OIDC endpoints, answered locally; CreateToken hands back the token 'first' holds.
+    vi.spyOn(axios, 'post').mockImplementation(async (url: string) => {
+      const data = url.endsWith('/client/register')
+        ? { clientId: 'cid', clientSecret: 'csec' }
+        : url.endsWith('/device_authorization')
+          ? {
+              deviceCode: 'dc',
+              userCode: 'UC',
+              verificationUri: 'https://device.example/',
+              expiresIn: 600,
+              interval: 1,
+            }
+          : { accessToken: 'new-access', refreshToken: REFRESH, expiresIn: 3600 };
+      return { status: 200, data, headers: {} } as never;
+    });
+    vi.useFakeTimers();
+    const logins = new DeviceLoginManager(pool);
+    const { id } = await logins.start({});
+    await vi.advanceTimersByTimeAsync(1_000); // the first CreateToken poll
+    await vi.waitFor(() => expect(logins.get(id)?.status).not.toBe('pending'));
+
+    const session = logins.get(id);
+    expect(session).toMatchObject({
+      status: 'failed',
+      error: expect.stringMatching(/already exists in account "first"/),
+    });
+    expect(session?.accountId).toBeUndefined();
+    expect(session?.error).not.toMatch(/account added/);
+    expect(pool.list().map((a) => a.name)).toEqual(['first']);
   });
 });
