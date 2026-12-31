@@ -72,8 +72,10 @@ export interface CreditAudit {
   period?: AuditPeriod;
   /** The last quota query: upstream usage, our count then, and gap = upstream − ours − baseline. */
   lastCheck?: { upstream: number; ours: number; gap: number; at: string };
-  /** Quota queries in a row whose gap reached the threshold. */
+  /** Quota queries in a row whose gap reached the threshold, counted at least 10 min apart. */
   strikes: number;
+  /** When the last strike was counted (ISO); absent while `strikes` is 0. */
+  lastStrikeAt?: string;
   /** Set after 3 strikes in a row, cleared when the gap falls back. Shown only, never disables. */
   usedElsewhere: boolean;
 }

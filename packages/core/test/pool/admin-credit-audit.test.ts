@@ -86,6 +86,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await app?.close();
   app = undefined;
   vi.restoreAllMocks();
@@ -129,13 +130,17 @@ async function status(a: FastifyInstance) {
 
 describe('GET /admin/api/status: credit audit and credits left', () => {
   it('returns per account our count, the upstream usage, the gap and the mark', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const pool = makePool(['a', 'b']);
     const spy = vi.mocked(SingleTokenManager.prototype.getUsageLimits);
     spy.mockResolvedValue(usage(100, 1000));
     await pool.refreshQuota('a');
     pool.recordCredits('a', 50);
     spy.mockResolvedValue(usage(190, 1000));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 10 * 60_000); // over-the-line queries count 10 min apart
+      await pool.refreshQuota('a');
+    }
 
     const s = await status(await build(pool, fakeLog([]).store));
     expect(s.credit.usedElsewhere).toBe(1);

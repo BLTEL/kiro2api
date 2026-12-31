@@ -74,7 +74,7 @@
  * Next to the upstream quota the pool keeps its own count of the credits billed per account
  * in the current upstream period, and compares the two after every successful quota query
  * (`auditCredits`). A gap the upstream reports beyond what this pool billed, three queries in
- * a row, marks the account as used elsewhere. The mark is shown on the admin page only; it
+ * a row at least 10 minutes apart, marks the account as used elsewhere. The mark is shown on the admin page only; it
  * never disables an account or changes selection.
  */
 
@@ -193,6 +193,8 @@ const AUDIT = {
   gapShare: 0.1,
   /** Quota queries in a row with such a gap before the account is marked. */
   strikes: 3,
+  /** Least time between two counted strikes. */
+  strikeGapMs: 10 * 60_000,
 };
 
 /**
@@ -205,6 +207,13 @@ const AUDIT = {
  * request may be billed to either. Our count = `stats.credits` − its value when counting
  * started. A query is over the line when gap ≥ max(30, 10 % of our count); 3 in a row set the
  * mark, one under the line clears it.
+ *
+ * Two counted strikes are at least 10 minutes apart: an over-the-line query sooner than that
+ * after the last counted one only updates `lastCheck`. Otherwise a burst of queries ("refresh
+ * all" clicked twice, or one next to a background check) reaches 3 within seconds, and a gap
+ * that is only requests still in flight gets marked. Clearing has no such wait: a wrong clear
+ * only delays a mark (which is display only), a wrong mark sends someone after an account, and
+ * a query under the line is real evidence the gap closed.
  *
  * A period is one upstream quota cycle, told apart by `quota.resetsAt` (upstream
  * `nextDateReset`, which moves to the next reset when the cycle rolls over). On the first
@@ -235,6 +244,7 @@ export function auditCredits(
     };
     audit.lastCheck = { upstream, ours: 0, gap: 0, at };
     audit.strikes = 0;
+    audit.lastStrikeAt = undefined;
     audit.usedElsewhere = false;
     return wasMarked ? 'cleared' : undefined;
   }
@@ -242,12 +252,16 @@ export function auditCredits(
   const gap = upstream - ours - period.baseline;
   audit.lastCheck = { upstream, ours, gap, at };
   if (gap >= Math.max(AUDIT.minGap, ours * AUDIT.gapShare)) {
+    const last = Date.parse(audit.lastStrikeAt ?? '');
+    if (audit.strikes > 0 && now - last < AUDIT.strikeGapMs) return undefined;
     audit.strikes++;
+    audit.lastStrikeAt = at;
     if (audit.strikes < AUDIT.strikes || audit.usedElsewhere) return undefined;
     audit.usedElsewhere = true;
     return 'marked';
   }
   audit.strikes = 0;
+  audit.lastStrikeAt = undefined;
   if (!audit.usedElsewhere) return undefined;
   audit.usedElsewhere = false;
   return 'cleared';

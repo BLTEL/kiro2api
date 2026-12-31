@@ -90,6 +90,8 @@ let file: string;
 let quota: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
+  // Only the clock is faked: over-the-line queries must be 10 minutes apart to count.
+  vi.useFakeTimers({ toFake: ['Date'] });
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro2api-audit-'));
   file = path.join(dir, 'accounts.json');
   quota = vi
@@ -98,6 +100,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -111,12 +114,20 @@ function makePool(ids: string[]): { pool: AccountPool; store: AccountStore } {
 
 const auditOf = (pool: AccountPool, id = 'a') => pool.list().find((x) => x.id === id)?.audit;
 
+const STRIKE_GAP_MS = 10 * 60_000;
+
+/** A quota query `afterMs` after the previous one (default 10 min, so an over-the-line one counts). */
+async function check(pool: AccountPool, afterMs = STRIKE_GAP_MS): Promise<void> {
+  vi.setSystemTime(Date.now() + afterMs);
+  await pool.refreshQuota('a');
+}
+
 describe('credit audit: our count against the upstream one', () => {
   it('an account that joins with 100 used upstream and nothing billed here has gap 0', async () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({
       baseline: 100,
       periodCredits: 0,
@@ -124,7 +135,7 @@ describe('credit audit: our count against the upstream one', () => {
       strikes: 0,
       usedElsewhere: false,
     });
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 0 }, usedElsewhere: false });
   });
 
@@ -132,26 +143,26 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 20);
     pool.recordCredits('a', 30);
     expect(auditOf(pool)?.periodCredits).toBe(50);
 
     quota.mockResolvedValue(usage(190, reset));
-    await pool.refreshQuota('a');
-    await pool.refreshQuota('a');
+    await check(pool);
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({
       lastCheck: { upstream: 190, ours: 50, gap: 40 },
       strikes: 2,
       usedElsewhere: false,
     });
 
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ strikes: 3, usedElsewhere: true });
 
     // The gap falls back under max(30, 10 %): the mark goes away.
     quota.mockResolvedValue(usage(160, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({
       lastCheck: { gap: 10 },
       strikes: 0,
@@ -163,11 +174,11 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 50);
     for (const upstream of [190, 190, 150, 190, 190]) {
       quota.mockResolvedValue(usage(upstream, reset));
-      await pool.refreshQuota('a');
+      await check(pool);
     }
     expect(auditOf(pool)).toMatchObject({ strikes: 2, usedElsewhere: false });
   });
@@ -176,15 +187,15 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(0, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 1000);
     // gap 40 < max(30, 100): not over the line.
     quota.mockResolvedValue(usage(1040, reset));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 40 }, usedElsewhere: false });
     // gap 100 >= 100: over the line.
     quota.mockResolvedValue(usage(1100, reset));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 100 }, usedElsewhere: true });
   });
 
@@ -192,10 +203,10 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 50);
     quota.mockResolvedValue(usage(150, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 0 } });
 
     // The upstream rolled over (new reset time). 45 credits were billed here after the
@@ -203,7 +214,7 @@ describe('credit audit: our count against the upstream one', () => {
     pool.recordCredits('a', 45);
     const next = reset + 30 * DAY_S;
     quota.mockResolvedValue(usage(45, next));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({
       periodCredits: 0,
       baseline: 45,
@@ -215,7 +226,7 @@ describe('credit audit: our count against the upstream one', () => {
 
     pool.recordCredits('a', 10);
     quota.mockResolvedValue(usage(55, next));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(pool);
     expect(auditOf(pool)).toMatchObject({
       periodCredits: 10,
       lastCheck: { gap: 0 },
@@ -227,28 +238,28 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(0, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     quota.mockResolvedValue(usage(500, reset));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(pool);
     expect(auditOf(pool)?.usedElsewhere).toBe(true);
 
     quota.mockResolvedValue(usage(0, reset + 30 * DAY_S));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ baseline: 0, strikes: 0, usedElsewhere: false });
   });
 
   it('without a reset time from the upstream, usage falling below the baseline starts a new period', async () => {
     const { pool } = makePool(['a']);
     quota.mockResolvedValue(usageWithoutReset(100));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 50);
     quota.mockResolvedValue(usageWithoutReset(150));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ baseline: 100, lastCheck: { gap: 0 } });
 
     // Next month: the upstream counts from 0 again (20 already used), and says no reset time.
     quota.mockResolvedValue(usageWithoutReset(20));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({
       baseline: 20,
       periodCredits: 0,
@@ -258,7 +269,7 @@ describe('credit audit: our count against the upstream one', () => {
     // Use elsewhere in the new month is seen again.
     pool.recordCredits('a', 10);
     quota.mockResolvedValue(usageWithoutReset(70));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 40 }, strikes: 1 });
   });
 
@@ -266,29 +277,76 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool } = makePool(['a']);
     const later = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usageWithoutReset(0, [bonus(80, later)]));
-    await pool.refreshQuota('a');
+    await check(pool);
     quota.mockResolvedValue(usageWithoutReset(0, [bonus(200, later)]));
-    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(pool);
     expect(auditOf(pool)).toMatchObject({ baseline: 80, usedElsewhere: true });
 
     // The grant is no longer active: its 200 used are gone from the upstream total.
     quota.mockResolvedValue(usageWithoutReset(0, [bonus(200, later, 'EXPIRED')]));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ baseline: 0, strikes: 0, usedElsewhere: false });
     pool.recordCredits('a', 10);
     quota.mockResolvedValue(usageWithoutReset(50, [bonus(200, later, 'EXPIRED')]));
-    await pool.refreshQuota('a');
+    await check(pool);
     expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 40 }, strikes: 1 });
+  });
+
+  it('over-the-line queries closer than 10 minutes to the last counted one only update the last check', async () => {
+    const { pool } = makePool(['a']);
+    const reset = nowS() + 10 * DAY_S;
+    quota.mockResolvedValue(usage(100, reset));
+    await check(pool);
+    pool.recordCredits('a', 50);
+    quota.mockResolvedValue(usage(190, reset));
+    await check(pool); // counted: 1
+    quota.mockResolvedValue(usage(195, reset));
+    await check(pool, 5_000);
+    expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 45 }, strikes: 1 });
+    await check(pool, 9 * 60_000); // 9 min 5 s after the counted one
+    expect(auditOf(pool)?.strikes).toBe(1);
+    await check(pool, 60_000); // 10 min 5 s: counted: 2
+    expect(auditOf(pool)?.strikes).toBe(2);
+    await check(pool); // counted: 3
+    expect(auditOf(pool)).toMatchObject({ strikes: 3, usedElsewhere: true });
+  });
+
+  it('a burst of quota queries (refresh all, or one next to a background query) cannot reach the mark', async () => {
+    const { pool } = makePool(['a']);
+    const reset = nowS() + 10 * DAY_S;
+    quota.mockResolvedValue(usage(100, reset));
+    await check(pool);
+    pool.recordCredits('a', 50);
+    quota.mockResolvedValue(usage(190, reset));
+    for (let i = 0; i < 5; i++) await check(pool, 1_000);
+    expect(auditOf(pool)).toMatchObject({
+      lastCheck: { gap: 40 },
+      strikes: 1,
+      usedElsewhere: false,
+    });
+  });
+
+  it('a query under the line clears the streak and the mark at once, also within 10 minutes', async () => {
+    const { pool } = makePool(['a']);
+    const reset = nowS() + 10 * DAY_S;
+    quota.mockResolvedValue(usage(0, reset));
+    await check(pool);
+    quota.mockResolvedValue(usage(500, reset));
+    for (let i = 0; i < 3; i++) await check(pool);
+    expect(auditOf(pool)?.usedElsewhere).toBe(true);
+    quota.mockResolvedValue(usage(10, reset));
+    await check(pool, 1_000);
+    expect(auditOf(pool)).toMatchObject({ strikes: 0, usedElsewhere: false });
   });
 
   it('a failed quota query leaves the audit as it was', async () => {
     const { pool } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(0, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
-    await pool.refreshQuota('a');
+    await check(pool);
+    await check(pool);
     quota.mockRejectedValue(new Error('upstream down'));
     await expect(pool.refreshQuota('a')).rejects.toThrow('upstream down');
     expect(auditOf(pool)).toMatchObject({ strikes: 2, usedElsewhere: false });
@@ -298,7 +356,7 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool, store } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 50);
     store.saveNow();
 
@@ -311,7 +369,7 @@ describe('credit audit: our count against the upstream one', () => {
     const back = new AccountPool(config, again);
 
     quota.mockResolvedValue(usage(350, reset));
-    for (let i = 0; i < 3; i++) await back.refreshQuota('a');
+    for (let i = 0; i < 3; i++) await check(back);
     expect(auditOf(back)).toMatchObject({
       periodCredits: 250,
       lastCheck: { upstream: 350, ours: 250, gap: 0 },
@@ -324,7 +382,7 @@ describe('credit audit: our count against the upstream one', () => {
     const { pool, store } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
     quota.mockResolvedValue(usage(100, reset));
-    await pool.refreshQuota('a');
+    await check(pool);
     pool.recordCredits('a', 5);
     store.saveNow();
 
