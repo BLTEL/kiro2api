@@ -30,7 +30,7 @@ export const MAX_CACHE_BREAKPOINTS = 4;
 
 export const CACHE_LOOKBACK_POSITIONS = 20;
 
-/** Claude Code's per-request billing block in `system`; it is not part of the cached prompt. */
+/** Claude Code's per-request billing line at the start of `system`; not part of the cached prompt. */
 export const BILLING_HEADER_PREFIX = 'x-anthropic-billing-header:';
 
 // ---------------------------------------------------------------------------

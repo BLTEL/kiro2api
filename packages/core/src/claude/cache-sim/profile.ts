@@ -10,8 +10,8 @@
  *
  * Positions, in prompt order (Anthropic renders tools → system → messages):
  *   tool      one per tool definition
- *   system    one per system block (a string is one block); `x-anthropic-billing-header:` blocks
- *             are left out entirely
+ *   system    one per system block (a string is one block). A leading `x-anthropic-billing-header:`
+ *             line is left out; a block holding only that line adds no position
  *   context   one: `thinking`, `output_config.effort`, `tool_choice`, whether any image is
  *             present. After tools and system, so changing it keeps their hashes and changes every
  *             message position (Anthropic's invalidation tiers). 0 tokens.
@@ -189,9 +189,16 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
   else if (typeof system === 'string') systemBlocks = [{ type: 'text', text: system }];
   else if (Array.isArray(system)) systemBlocks = system;
   else return 'invalid_body';
-  for (const block of systemBlocks) {
-    if (!isRecord(block)) return 'invalid_body';
-    if (typeof block.text === 'string' && block.text.startsWith(BILLING_HEADER_PREFIX)) continue;
+  for (const raw of systemBlocks) {
+    if (!isRecord(raw)) return 'invalid_body';
+    let block = raw;
+    if (typeof raw.text === 'string' && raw.text.startsWith(BILLING_HEADER_PREFIX)) {
+      // Drop the billing line only; a block holding nothing else adds no position.
+      const newline = raw.text.indexOf('\n');
+      if (newline < 0) continue;
+      block = { ...raw, text: raw.text.slice(newline + 1) };
+      if (block.text === '') continue;
+    }
     const marker = blockMarker(block);
     if (!marker.ok) return marker.reason;
     segments.push({

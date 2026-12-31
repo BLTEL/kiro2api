@@ -472,6 +472,25 @@ describe('哈希签名', () => {
     expect(hashes(a)).toEqual(hashes(profileOf(body())));
   });
 
+  it('system 是字符串且以计费头开头时,只去掉计费头那一行', () => {
+    const header = (h: string) => `x-anthropic-billing-header: cc_version=1; cch=${h};`;
+    const withHeader = (rest: string, h = 'aaaa') =>
+      profileOf(body({ system: `${header(h)}\n${rest}` }));
+    const a = withHeader(LONG);
+    expect(a.positions[1]?.kind).toBe('system');
+    expect(a.positions[1]?.tokens).toBeGreaterThan(512);
+    expect(withHeader(`${LONG} changed`).positions[1]?.prefixHash).not.toBe(
+      a.positions[1]?.prefixHash,
+    );
+    expect(hashes(withHeader(LONG, 'bbbb'))).toEqual(hashes(a));
+    expect(hashes(a)).toEqual(hashes(profileOf(body({ system: LONG }))));
+  });
+
+  it('system 块里计费头后面还有内容时,同样只去掉那一行', () => {
+    const block = `x-anthropic-billing-header: cch=1;\n${LONG}`;
+    expect(hashes(profileOf(body({ system: [text(block)] })))).toEqual(hashes(profileOf(body())));
+  });
+
   it('模型名进哈希;同一上游模型的不同写法共用一条链', () => {
     const opus = profileOf(body());
     expect(profileOf(body({ model: 'claude-sonnet-5-5' })).positions[0]?.prefixHash).not.toBe(
