@@ -98,6 +98,21 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 - Key 存在 accounts 文件同目录的 `client-keys.json`（用 `KIRO2CLAUDE_CLIENT_KEYS_FILE` 改位置），只存 SHA-256 摘要，不存明文，权限 600。请求日志里记下每个请求用的是哪个 Key。
 - `KIRO2CLAUDE_API_KEY` 不在这个文件里，照旧可用，没有上限。没有这个文件时，行为和以前一样。
 
+## 下游模拟缓存
+
+默认关闭。打开 `KIRO2CLAUDE_CACHE_SIM=true` 后，网关按客户端请求里的 `cache_control` 断点，模拟 Anthropic 的 prompt cache，把缓存读写写进回给下游的 usage —— 给接计费中转的客户端用。
+
+- 只作用于 Claude Messages 两个端点（`/claude/v1/messages`、`/api/claude/v1/messages`）。OpenAI 端点和 GPT 模型不接：OpenAI 请求没有 `cache_control`。
+- 按客户端 Key 分开记，一个 Key 写进去的缓存别的 Key 读不到。
+- 条目有效期 = max(客户端声明的 TTL, `KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S`)，命中时续期。默认下限 3600 秒，所以客户端声明 5 分钟的条目也按 1 小时算。
+- 只有完整成功的请求才写进账本：失败、断连、空流都不写。
+- 总量仍是网关自己记的 prompt，模拟只决定三个字段之间的比例，所以 `input + cache_creation + cache_read` 和不开模拟时一样。
+- 开着时 usage 里多一个 Anthropic 形状的 `cache_creation`，按断点声明的 TTL 分 5m 和 1h 两档。
+- 账本存在 accounts 文件同目录的 `cache-sim.json`，只存哈希、token 数和过期时间，不存请求内容，权限 600。
+- **和网关自己对上游真实缓存的精确记账是两套东西，互不读写。** 精确数照旧进请求日志、照旧用来算成本；请求日志新增的 `billed_input` / `billed_cache_write` / `billed_cache_read` / `billed_output` 四列记 wire 上实际发出的值（模拟关着时也记），两者相减就是毛利。
+- 下游报命中、上游其实已经冷掉的偏差是已知的：上游缓存只活约 5 分钟。
+- 回滚：设回 `false` 重启，wire 上的字节和没有这个功能时完全一样。
+
 ## 思考（thinking）怎么控制
 
 思考在 Kiro 里是请求参数，不是单独的模型，所以模型列表里没有 `-thinking` 版本。规则很简单：
@@ -132,6 +147,10 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 | `KIRO2CLAUDE_REQUEST_LOG_DAYS` | 请求日志保留天数，默认 30，设为 0 关闭 |
 | `KIRO2CLAUDE_REQUEST_LOG_FILE` | 请求日志文件，默认是 accounts 文件同目录的 `requests.db` |
 | `KIRO2CLAUDE_CLIENT_KEYS_FILE` | 客户端 Key 文件，默认是 accounts 文件同目录的 `client-keys.json`，见「多个客户端 Key」 |
+| `KIRO2CLAUDE_CACHE_SIM` | 下游模拟缓存，默认 `false`，见「下游模拟缓存」 |
+| `KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S` | 模拟缓存条目有效期下限（秒），默认 3600，范围 0–3600，0 = 按客户端声明 |
+| `KIRO2CLAUDE_CACHE_SIM_FILE` | 模拟缓存账本文件，默认是 accounts 文件同目录的 `cache-sim.json` |
+| `KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES` | 模拟缓存账本条目上限，默认 100000，超出按最后命中时间淘汰 |
 | `KIRO2CLAUDE_HOST` / `KIRO2CLAUDE_PORT` | 监听地址和端口，默认 `127.0.0.1:8080`，容器里要设成 `0.0.0.0` |
 | `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` | 请求体上限（MB），默认 50，范围 1–200，超出回 413 |
 

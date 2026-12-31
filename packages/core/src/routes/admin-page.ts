@@ -963,6 +963,17 @@ a { color: var(--accent); }
   }
   function pct(part, whole) { return whole ? (part / whole * 100).toFixed(1) + '%' : '-'; }
   function promptOf(x) { return (x.inputTokens || 0) + (x.cacheReadTokens || 0) + (x.cacheWriteTokens || 0); }
+  // wire 上实际发出的四个 usage 字段(billed_* 列)。上面那一行是网关自己的精确记账 =
+  // 账号被扣的钱,这一行是下游被计的钱,两者相减就是毛利。cache_sim 说明这一行怎么来的。
+  function billedOf(l) {
+    if (l.billedInputTokens == null) return '-';
+    var nums = [l.billedInputTokens, l.billedCacheReadTokens, l.billedCacheWriteTokens, l.billedOutputTokens]
+      .map(function (n) { return n == null ? '-' : n.toLocaleString(); }).join(' / ');
+    var why = { on: '按客户端 cache_control 模拟', unsupported_model: '不模拟：模型不支持', invalid_body: '不模拟：请求体读不出断点',
+      invalid_cache_control: '不模拟：cache_control 不合法', uncacheable_block: '不模拟：断点落在不可缓存的块上',
+      too_many_breakpoints: '不模拟：断点超过 4 个', ttl_order: '不模拟：1h 断点排在 5m 之后', ttl_conflict: '不模拟：同一位置两个 TTL' }[l.cacheSim];
+    return nums + (why ? ' <span class="sub">' + esc(why) + '</span>' : '');
+  }
   function renderWindow() {
     var b = rangeBounds();
     var names = { '1h': '最近 1 小时', today: '今天（本机时区 0 点起）', yesterday: '昨天（本机时区 0 点到 24 点）',
@@ -1105,6 +1116,7 @@ a { color: var(--accent); }
       ['错误', err],
       ['上游报告的上下文', l.contextTokens == null ? '-' : l.contextTokens.toLocaleString()],
       ['总输入 / 缓存读 / 缓存写 / 输出', tokens + ' <span class="sub">' + esc(source) + '</span>'],
+      ['下游看到的（输入 / 缓存读 / 缓存写 / 输出）', billedOf(l)],
       ['credits', credits],
       ['空流重试', l.emptyAttempts + ' 次'],
       ['限速等待', (l.throttleRetries || 0) + ' 次重试，共等 ' + fmtMs(l.throttleWaitMs || 0)],
