@@ -385,6 +385,24 @@ describe('验收 5:不合法的断点组合 → 不模拟,不抛错', () => {
     expect(buildCacheSimProfile(body)).toEqual({ kind: 'skip', reason: 'unsupported_model' });
   });
 
+  it('tool_use.input 嵌套过深(序列化会爆栈)→ invalid_body,不抛错', () => {
+    let input: Json = { leaf: true };
+    for (let i = 0; i < 20_000; i++) input = { a: input };
+    const body = {
+      model: MODEL,
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'Read', input }] },
+        { role: 'user', content: 'next' },
+      ],
+    };
+    let plan: unknown;
+    expect(() => {
+      plan = buildCacheSimProfile(body);
+    }).not.toThrow();
+    expect(plan).toEqual({ kind: 'skip', reason: 'invalid_body' });
+  });
+
   it('合法组合照常模拟:1h 在 5m 前、最后一块显式 TTL 与顶层相同(顶层不占名额)', () => {
     expect(buildCacheSimProfile(ok(sys('1h', '5m'))).kind).toBe('simulate');
     const fourPlusNoop = ok(

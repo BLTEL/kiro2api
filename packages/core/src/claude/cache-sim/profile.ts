@@ -5,7 +5,8 @@
  * Input is the raw inbound body (`unknown`): the schema transform drops the top-level
  * `cache_control` and `preprocessSystem` keeps only system text, so the markers must be read
  * before either runs. Parsing is defensive and nothing here throws on a malformed body; a body
- * the simulation cannot use comes back as `{kind: 'skip', reason}`.
+ * the simulation cannot use (including one nested too deeply to serialize) comes back as
+ * `{kind: 'skip', reason}`.
  *
  * Positions, in prompt order (Anthropic renders tools → system → messages):
  *   tool      one per tool definition
@@ -354,7 +355,20 @@ function skip(reason: CacheSimSkipReason): CacheSimPlan {
   return { kind: 'skip', reason };
 }
 
+/**
+ * The simulation plan for a raw inbound body. Never throws: serialization and token counting
+ * recurse over the JSON, so a body nested deeply enough overflows the stack; that and any other
+ * failure skips the request as `invalid_body` (the request itself is unaffected).
+ */
 export function buildCacheSimProfile(body: unknown): CacheSimPlan {
+  try {
+    return buildProfile(body);
+  } catch {
+    return skip('invalid_body');
+  }
+}
+
+function buildProfile(body: unknown): CacheSimPlan {
   if (!isRecord(body) || typeof body.model !== 'string') return skip('invalid_body');
   const model = mapModel(body.model);
   if (model === undefined || !model.startsWith('claude-')) return skip('unsupported_model');
