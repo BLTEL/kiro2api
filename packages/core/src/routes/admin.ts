@@ -9,7 +9,11 @@ import axios from 'axios';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { MODELS } from '../claude/models-catalog.js';
 import { egressHttp, egressIds, markEgressUp } from '../kiro/egress.js';
-import type { AccountPool, AccountView } from '../pool/account-pool.js';
+import {
+  type AccountPool,
+  type AccountView,
+  CredentialRefusedError,
+} from '../pool/account-pool.js';
 import type { DeviceLoginManager } from '../pool/device-login.js';
 import { type EgressRegistry, NotFoundError } from '../pool/egress-registry.js';
 import { parseImport } from '../pool/import-credentials.js';
@@ -307,6 +311,58 @@ export async function registerAdminRoutes(
         }
         return { ok: true };
       });
+
+      // Log an existing account in again: same device-code flow, but the finished credential
+      // replaces this account's own instead of adding a second account.
+      api.post<IdParams & { Body: { startUrl?: unknown; region?: unknown } }>(
+        '/accounts/:id/relogin',
+        async (request, reply) => {
+          if (!pool.has(request.params.id)) return fail(reply, 404, 'account not found');
+          try {
+            const body = request.body ?? {};
+            return await logins.start({
+              startUrl: optString(body.startUrl, 'startUrl'),
+              region: optString(body.region, 'region'),
+              targetId: request.params.id,
+            });
+          } catch (e) {
+            return fail(reply, 400, e);
+          }
+        },
+      );
+
+      // Paste a credential onto an existing account. Verified before anything is written; a
+      // refused one (another person's account, a token another account holds) is a 400 and
+      // leaves the old credential untouched, an upstream failure a 502.
+      api.put<IdParams & { Body: { text?: unknown } }>(
+        '/accounts/:id/credentials',
+        async (request, reply) => {
+          if (!pool.has(request.params.id)) return fail(reply, 404, 'account not found');
+          let parsed: ReturnType<typeof parseImport>;
+          try {
+            const text = optString(request.body?.text, 'text');
+            if (!text) return fail(reply, 400, 'text is required');
+            parsed = parseImport(text);
+          } catch (e) {
+            return fail(reply, 400, e);
+          }
+          const [account, ...rest] = parsed.accounts;
+          if (!account) return fail(reply, 400, parsed.errors.join('; ') || 'no credential found');
+          if (rest.length > 0) {
+            return fail(reply, 400, 'the pasted text holds several credentials; paste one');
+          }
+          try {
+            const { email } = await pool.replaceCredentials(request.params.id, {
+              credentials: account.credentials,
+              source: account.source,
+              startUrl: account.startUrl,
+            });
+            return { ok: true, email, errors: parsed.errors };
+          } catch (e) {
+            return fail(reply, e instanceof CredentialRefusedError ? 400 : 502, e);
+          }
+        },
+      );
 
       api.post<IdParams>('/accounts/:id/quota', async (request, reply) => {
         if (!pool.has(request.params.id)) return fail(reply, 404, 'account not found');

@@ -426,6 +426,27 @@ export interface NewAccount {
   egress?: string;
 }
 
+/** A new credential for an account that already exists (`replaceCredentials`). */
+export interface ReplacementCredentials {
+  credentials: KiroCredentials;
+  /** How the new credential was obtained; absent keeps the account's current source. */
+  source?: Exclude<AccountSource, 'kiro-cli'>;
+  /** Start URL of the new login; absent keeps the account's current one. */
+  startUrl?: string;
+}
+
+/**
+ * The new credential was refused before anything changed: it belongs to another person, to
+ * another account in this pool, or the account cannot take one at all. A fault of the request,
+ * not of the upstream, so the admin API answers 400 and the old credential is untouched.
+ */
+export class CredentialRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CredentialRefusedError';
+  }
+}
+
 /** One row of the egress overview on the admin page. */
 export interface EgressView {
   id: string;
@@ -984,6 +1005,11 @@ export class AccountPool implements TokenSource {
     return this.#slots.get(id)?.account.name;
   }
 
+  /** The egress of one account (`direct` when unknown or never assigned). */
+  egressOfAccount(id: string): string {
+    return egressOf(this.#slots.get(id)?.account.egress);
+  }
+
   /**
    * Accounts with their current credentials, in a shape `parseImport` reads back
    * (`{ accounts: [{ name, email, startUrl, credentials }] }`). The access token
@@ -1078,6 +1104,78 @@ export class AccountPool implements TokenSource {
     const onDisk = cli && this.#kiroCliDiskRefreshToken();
     if (onDisk && constantTimeEq(onDisk, refreshToken)) return cli;
     return undefined;
+  }
+
+  /**
+   * Put a new credential on an account that already exists, keeping everything else.
+   *
+   * This is what "log in again" and "paste a new credential" do: the account keeps its id,
+   * name, egress, stats and credit audit, so a re-login after the refresh token was rejected
+   * does not start a new account with an empty history.
+   *
+   * The new credential is proved **before** anything is written: a throwaway
+   * `SingleTokenManager` with no persistence refreshes it and queries the upstream quota, and
+   * the email it answers must be the one this account already knows. A different email means
+   * two people's usage would be counted on one account, so it is refused. Only after both
+   * pass does the slot get rebuilt; until then the old credential is not touched by one byte
+   * (the throwaway manager writes nowhere, so even its refresh cannot leak into the store).
+   *
+   * Refused (nothing changed, `CredentialRefusedError`): the kiro-cli account, whose
+   * credential lives in kiro-cli's own SQLite; a refresh token another pool account already
+   * holds; an email that is not this account's.
+   */
+  async replaceCredentials(id: string, input: ReplacementCredentials): Promise<{ email?: string }> {
+    const slot = this.#slots.get(id);
+    if (!slot) throw new Error(`unknown pool account: ${id}`);
+    if (slot.account.source === KIRO_CLI_ACCOUNT_ID) {
+      throw new CredentialRefusedError(
+        'the kiro-cli account takes its credential from kiro-cli; log in with kiro-cli itself',
+      );
+    }
+    const holder = this.#holderOf(input.credentials.refreshToken);
+    if (holder && holder.account.id !== id) {
+      throw new CredentialRefusedError(
+        `credential already exists in account "${holder.account.name}" (same refresh token); not replaced`,
+      );
+    }
+
+    const source = input.source ?? (slot.account.source as Exclude<AccountSource, 'kiro-cli'>);
+    const startUrl = input.startUrl ?? slot.account.startUrl;
+    const egress = slot.account.egress;
+    const probe = new SingleTokenManager(
+      this.#config,
+      input.credentials,
+      // Writes nowhere and re-reads nothing: a credential that fails verification must leave
+      // both the store and the account's live credential exactly as they were.
+      { save: () => undefined, reload: () => undefined },
+      () => egress,
+      input.credentials.profileArn
+        ? undefined
+        : (token, http) => resolveImportedProfile(token, startUrl, http),
+    );
+    await probe.acquireContext();
+    const usage = await probe.getUsageLimits();
+    const email = usage.userInfo?.email;
+    const known = slot.account.email;
+    if (known && email && known.toLowerCase() !== email.toLowerCase()) {
+      throw new CredentialRefusedError(
+        `the new credential belongs to a different account (expected ${known}); not replaced`,
+      );
+    }
+
+    const account = slot.account;
+    account.credentials = probe.credentials();
+    account.source = source;
+    account.startUrl = startUrl;
+    if (email) account.email = email;
+    const fresh = this.#makeSlot(account, this.#storePersistence(id));
+    this.#slots.set(id, fresh);
+    this.#enable(fresh);
+    this.#store.saveNow();
+    getLogger().info({ msg: 'pool account credential replaced', account: id, source });
+    // Quota, models and the subscription come from the account the credential now points at.
+    await this.refreshAccount(id).catch(() => undefined);
+    return { email: account.email };
   }
 
   /**

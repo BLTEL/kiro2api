@@ -330,6 +330,7 @@ a { color: var(--accent); }
       </div>
 
       <div id="loginBox" class="login-box hidden">
+        <div id="loginFor" class="sub hidden"></div>
         <div>用任意浏览器打开这个链接（点开或复制都行）：</div>
         <div class="conn-value"><a id="loginLink" target="_blank" rel="noopener noreferrer" style="word-break:break-all"></a><button data-copy="loginLink">复制链接</button></div>
         <div style="margin-top:8px">确认验证码：</div>
@@ -400,6 +401,18 @@ a { color: var(--accent); }
       <button id="xCancel">取消</button>
       <button id="xCopy">复制</button>
       <button class="primary" id="xDownload">下载 JSON</button>
+    </div>
+  </div>
+</div>
+<div id="recredMask" class="mask hidden">
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rcTitle">
+    <h3 id="rcTitle"></h3>
+    <div class="hint" style="margin:0">粘贴这个账号的新凭据（和「粘贴或上传凭据」同样的格式，一次只收一个账号）。先刷新并查一次额度，邮箱对得上才替换；验证不通过时原来的凭据不动。名字、出口、统计都保留。</div>
+    <textarea id="rcText" placeholder='粘贴 JSON，需要 refreshToken 加 clientId / clientSecret'></textarea>
+    <div id="rcMsg" class="msg"></div>
+    <div class="btns">
+      <button id="rcCancel">取消</button>
+      <button class="primary" id="rcSave">替换凭据</button>
     </div>
   </div>
 </div>
@@ -718,7 +731,9 @@ a { color: var(--accent); }
     m.innerHTML = '<button data-menu="quota">查额度</button>'
       + '<button data-menu="rename">改名</button>'
       + '<button data-menu="export">导出 JSON</button>'
-      + (a.source === 'kiro-cli' ? '' : '<hr><button class="danger" data-menu="delete">删除</button>');
+      + (a.source === 'kiro-cli' ? '' : '<hr><button data-menu="relogin">重新登录</button>'
+        + '<button data-menu="paste">粘贴新凭据</button>'
+        + '<hr><button class="danger" data-menu="delete">删除</button>');
     document.body.appendChild(m);
     var r = anchor.getBoundingClientRect();
     var top = r.bottom + 4 + m.offsetHeight > window.innerHeight - 8 ? r.top - 4 - m.offsetHeight : r.bottom + 4;
@@ -730,6 +745,8 @@ a { color: var(--accent); }
       closeMenu();
       var p;
       if (act === 'export') { openExport([a]); return; }
+      if (act === 'relogin') { startRelogin(a); return; }
+      if (act === 'paste') { openRecred(a); return; }
       if (act === 'quota') {
         p = api('POST', '/accounts/' + a.id + '/quota').then(function () { toast('已刷新「' + a.name + '」的额度'); });
       } else if (act === 'rename') {
@@ -804,6 +821,7 @@ a { color: var(--accent); }
     if (ev.key !== 'Escape') return;
     if (menuFor) closeMenu();
     if (!$('exportMask').classList.contains('hidden')) closeExport();
+    if (!$('recredMask').classList.contains('hidden')) closeRecred();
   });
 
   // ---------- 上传凭据文件 ----------
@@ -844,6 +862,7 @@ a { color: var(--accent); }
   function stopLogin() {
     if (loginTimer) clearTimeout(loginTimer);
     loginTimer = null; loginId = null; $('loginBox').classList.add('hidden');
+    $('loginFor').textContent = ''; $('loginFor').classList.add('hidden');
     $('bStart').disabled = false; $('iStart').disabled = false;
   }
 
@@ -854,25 +873,85 @@ a { color: var(--accent); }
         $('loginState').textContent = '等待在浏览器中确认… 验证码 ' + fmtUntil(s.expiresAt) + '后过期';
         loginTimer = setTimeout(pollLogin, 2500); return;
       }
+      var wasRelogin = s.relogin;
       stopLogin();
-      if (s.status === 'success') { setMsg('登录成功，账号已加入池子。', true); load(); }
-      else setMsg('登录未完成（' + s.status + '）' + (s.error ? '：' + s.error : ''));
+      if (s.status === 'success') {
+        setMsg(wasRelogin ? '重新登录成功，凭据已替换，名字、出口和统计都保留。' : '登录成功，账号已加入池子。', true);
+        load();
+      }
+      else setMsg((wasRelogin ? '重新登录未完成（' : '登录未完成（') + s.status + '）' + (s.error ? '：' + s.error : ''));
       if (s.accountId) load();
     }).catch(function (e) { setMsg('查询登录状态失败：' + e.message); loginTimer = setTimeout(pollLogin, 5000); });
+  }
+
+  function showLoginBox(s, forName) {
+    loginId = s.id;
+    var link = s.verificationUriComplete || s.verificationUri;
+    $('loginLink').href = link; $('loginLink').textContent = link;
+    $('loginCode').textContent = s.userCode;
+    $('loginFor').textContent = forName ? '正在为账号「' + forName + '」重新登录，完成后替换它的凭据。' : '';
+    $('loginFor').classList.toggle('hidden', !forName);
+    $('loginBox').classList.remove('hidden');
+    pollLogin();
   }
 
   function startLogin(body) {
     setMsg('');
     $('bStart').disabled = true; $('iStart').disabled = true;
     api('POST', '/login/start', body).then(function (s) {
-      loginId = s.id;
-      var link = s.verificationUriComplete || s.verificationUri;
-      $('loginLink').href = link; $('loginLink').textContent = link;
-      $('loginCode').textContent = s.userCode;
-      $('loginBox').classList.remove('hidden');
-      pollLogin();
+      showLoginBox(s);
     }).catch(function (e) { stopLogin(); setMsg('无法开始登录：' + e.message); });
   }
+
+  // ---------- 重新登录、粘贴新凭据 ----------
+  function startRelogin(a) {
+    var body = {};
+    if (a.source === 'idc' || a.startUrl) {
+      var url = prompt('这个账号的 Start URL（Builder ID 账号请留空）', a.startUrl || '');
+      if (url === null) return;
+      if (url.trim()) {
+        body.startUrl = url;
+        body.region = prompt('Region', a.region || 'us-east-1') || 'us-east-1';
+      }
+    }
+    setMsg('');
+    $('bStart').disabled = true; $('iStart').disabled = true;
+    api('POST', '/accounts/' + a.id + '/relogin', body).then(function (s) {
+      showLoginBox(s, a.name);
+      setMsg('用下面的链接和验证码登录同一个账号（邮箱要和原来一致）。', true);
+      document.getElementById('loginBox').scrollIntoView({ block: 'nearest' });
+    }).catch(function (e) { stopLogin(); setMsg('无法开始重新登录：' + e.message); });
+  }
+
+  var recredFor = null;
+  function setRecredMsg(text, ok) {
+    var m = $('rcMsg'); m.textContent = text || ''; m.className = 'msg ' + (ok ? 'ok' : 'bad');
+  }
+  function openRecred(a) {
+    recredFor = a;
+    $('rcTitle').textContent = '给账号「' + a.name + '」换凭据';
+    $('rcText').value = '';
+    setRecredMsg('');
+    $('rcSave').disabled = false;
+    $('recredMask').classList.remove('hidden');
+    $('rcText').focus();
+  }
+  function closeRecred() { recredFor = null; $('recredMask').classList.add('hidden'); }
+  $('rcCancel').onclick = closeRecred;
+  $('recredMask').addEventListener('click', function (ev) { if (ev.target === this) closeRecred(); });
+  $('rcSave').onclick = function () {
+    if (!recredFor) return;
+    var a = recredFor, b = this;
+    b.disabled = true; setRecredMsg('验证中…', true);
+    api('PUT', '/accounts/' + a.id + '/credentials', { text: $('rcText').value }).then(function (r) {
+      closeRecred();
+      toast('已替换「' + a.name + '」的凭据' + (r.email ? '（' + r.email + '）' : ''));
+      load();
+    }).catch(function (e) {
+      if (e.message === 'unauthorized') { closeRecred(); return; }
+      setRecredMsg('替换失败：' + e.message);
+    }).then(function () { b.disabled = false; });
+  };
 
   $('bStart').onclick = function () { startLogin({ name: $('bName').value }); };
   $('iStart').onclick = function () {
@@ -1292,7 +1371,7 @@ a { color: var(--accent); }
   setInterval(function () {
     if (!key || $('app').classList.contains('hidden')) return;
     if (view === 'logs') { if ($('lAuto').checked && lOpenId === null) loadLogs(); }
-    else if (!menuFor && $('exportMask').classList.contains('hidden')
+    else if (!menuFor && $('exportMask').classList.contains('hidden') && $('recredMask').classList.contains('hidden')
       && !(document.activeElement && document.activeElement.tagName === 'SELECT')) load();
   }, 15000);
   if (key) showApp(); else showAuth('');
