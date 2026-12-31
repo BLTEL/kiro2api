@@ -3,10 +3,11 @@
  *
  * 路由里没被接住的异常、请求体解析失败、请求体超限都落到这里。钉死的是:
  *   - 按路由前缀出协议错误体:`/openai/v1`、`/api/openai/v1` 出 OpenAI 体,其它出 Claude 体;
- *   - 413 → `request_too_large`,其它 4xx → 400 `invalid_request_error`,其余 → 500;
+ *   - Fastify 自己的错误:413 → `request_too_large`,其它 4xx → 400 `invalid_request_error`;
+ *     其余(含带上游 `.status` 的内部异常)→ 502;
  *   - 响应体里绝不出现 `err.message`(leak detection),也不是 Fastify 默认的
  *     `{statusCode, code, error, message}`;
- *   - 客户端造成的 4xx 记 warn 不记 error;真实故障(500)仍记 error(反向守卫)。
+ *   - 客户端造成的 4xx 记 warn 不记 error;真实故障(502)仍记 error(反向守卫)。
  *
  * 装配镜像 index.ts:先 setErrorHandler 再注册各前缀作用域(路由在定义时记下当时的处理器)。
  * 「路由里抛错」用真实路由:mock 掉 `convertRequest`,三个模型 handler 都会把非
@@ -14,11 +15,13 @@
  */
 
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KiroProvider } from '../../src/kiro/provider.js';
+import { KiroHttpError } from '../../src/kiro/token-manager.js';
 import { HookBus } from '../../src/plugin-host/index.js';
 import { registerClaudeRoutes } from '../../src/routes/claude.js';
 import { gatewayErrorHandler } from '../../src/routes/error-handler.js';
@@ -29,14 +32,18 @@ import { getRequestContext, requestContextStorage } from '../../src/shared/reque
 const SENSITIVE = vi.hoisted(
   () => 'LEAK-SENTINEL RefreshTokenInvalidError profileArn=arn:aws:codewhisperer:REDACTED',
 );
-const state = vi.hoisted(() => ({ throwInConvert: false }));
+const state = vi.hoisted(() => ({
+  throwInConvert: false,
+  /** 抛哪个异常;未设 = 带敏感 message 的普通 Error。 */
+  error: undefined as Error | undefined,
+}));
 
 vi.mock('../../src/claude/converter.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/claude/converter.js')>();
   return {
     ...actual,
     convertRequest: (...args: Parameters<typeof actual.convertRequest>) => {
-      if (state.throwInConvert) throw new Error(SENSITIVE);
+      if (state.throwInConvert) throw state.error ?? new Error(SENSITIVE);
       return actual.convertRequest(...args);
     },
   };
@@ -167,23 +174,25 @@ describe('global error handler', () => {
 
   beforeEach(() => {
     state.throwInConvert = false;
+    state.error = undefined;
     recordLogs();
   });
 
   afterEach(async () => {
     state.throwInConvert = false;
+    state.error = undefined;
     vi.restoreAllMocks();
     await app?.close();
     app = undefined;
   });
 
-  describe('a plain Error thrown inside a route → 500, no message on the wire', () => {
+  describe('a plain Error thrown inside a route → 502, no message on the wire', () => {
     for (const { url, body } of CLAUDE_ROUTES) {
       it(`${url}: Claude error body`, async () => {
         app = await buildApp();
         state.throwInConvert = true;
         const res = await post(app, url, body);
-        expect(res.statusCode).toBe(500);
+        expect(res.statusCode).toBe(502);
         expectNoLeak(res.payload);
         expect(res.json()).toEqual({ error: { type: 'api_error', message: INTERNAL } });
         // 反向守卫:真实故障仍记 error,原始异常留在日志里供排障。
@@ -198,7 +207,7 @@ describe('global error handler', () => {
         app = await buildApp();
         state.throwInConvert = true;
         const res = await post(app, url, body);
-        expect(res.statusCode).toBe(500);
+        expect(res.statusCode).toBe(502);
         expectNoLeak(res.payload);
         expect(res.json()).toEqual({
           error: { message: INTERNAL, type: 'api_error', param: null, code: null },
@@ -210,7 +219,7 @@ describe('global error handler', () => {
     it('other paths: Claude error body', async () => {
       app = await buildApp();
       const res = await app.inject({ method: 'GET', url: '/plugin/boom' });
-      expect(res.statusCode).toBe(500);
+      expect(res.statusCode).toBe(502);
       expectNoLeak(res.payload);
       expect(res.json()).toEqual({ error: { type: 'api_error', message: INTERNAL } });
       expect(levels('error')).toHaveLength(1);
@@ -290,6 +299,96 @@ describe('global error handler', () => {
         expect(levels('warn').length).toBeGreaterThan(0);
       });
     }
+  });
+});
+
+describe('global error handler: an internal error that carries an HTTP status', () => {
+  // KiroHttpError / axios 错误自带 `.status`(上游的状态码)。没被调用点接住、落到这里时,
+  // 只有 Fastify 自己的错误(FST_ERR_*)才按它的状态码分 413 / 400;别的状态码不能当成
+  // 客户端错误,否则上游 401/403 会变成 400 invalid_request_error,还只记 warn。
+  const upstream403 = () => {
+    const e = new Error(SENSITIVE) as Error & { status: number };
+    e.status = 403;
+    return e;
+  };
+  const CASES = [
+    { name: 'plain Error with status 403', make: upstream403 },
+    { name: 'KiroHttpError(403)', make: () => new KiroHttpError(403, SENSITIVE, SENSITIVE) },
+  ];
+  const ROUTES = [
+    { url: '/claude/v1/messages', body: CLAUDE_BODY, openai: false },
+    { url: '/openai/v1/chat/completions', body: CHAT_BODY, openai: true },
+    { url: '/api/openai/v1/responses', body: RESPONSES_BODY, openai: true },
+  ];
+  let app: FastifyInstance | undefined;
+
+  beforeEach(() => {
+    state.throwInConvert = true;
+    recordLogs();
+  });
+
+  afterEach(async () => {
+    state.throwInConvert = false;
+    state.error = undefined;
+    vi.restoreAllMocks();
+    await app?.close();
+    app = undefined;
+  });
+
+  for (const c of CASES) {
+    for (const r of ROUTES) {
+      it(`${c.name} on ${r.url}: 502 api_error, neutral body, logged as error`, async () => {
+        state.error = c.make();
+        app = await buildApp();
+        const res = await post(app, r.url, r.body);
+        expect(res.statusCode).not.toBe(400);
+        expect(res.statusCode).toBe(502);
+        expectNoLeak(res.payload);
+        expect(res.json()).toEqual(
+          r.openai
+            ? { error: { message: INTERNAL, type: 'api_error', param: null, code: null } }
+            : { error: { type: 'api_error', message: INTERNAL } },
+        );
+        expect(levels('error')).toHaveLength(1);
+        expect(levels('warn')).toHaveLength(0);
+      });
+    }
+  }
+});
+
+describe('global error handler: client disconnects before the body is complete', () => {
+  // Fastify 读请求体时拿到请求流的 ECONNRESET('aborted'),补上 statusCode 400 但没有
+  // FST_ERR_ 码。这是客户端造成的:不能因为「不是 Fastify 的错误」就记成 502 / error。
+  let app: FastifyInstance | undefined;
+
+  beforeEach(() => recordLogs());
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await app?.close();
+    app = undefined;
+  });
+
+  it('logs warn, not error', async () => {
+    app = await buildApp();
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const { port } = app.server.address() as net.AddressInfo;
+    await new Promise<void>((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(
+          'POST /claude/v1/messages HTTP/1.1\r\nHost: localhost\r\n' +
+            `x-api-key: ${API_KEY}\r\ncontent-type: application/json\r\n` +
+            'content-length: 1000\r\n\r\n{"model":',
+        );
+        setTimeout(() => socket.destroy(), 50);
+      });
+      socket.on('error', reject);
+      socket.on('close', () => resolve());
+    });
+    for (let i = 0; i < 50 && logs.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(levels('error')).toHaveLength(0);
+    expect(levels('warn').map((l) => l.obj.error_code)).toEqual(['ECONNRESET']);
   });
 });
 

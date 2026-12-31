@@ -8,10 +8,20 @@
  *
  * - 错误体按路由前缀选:`/openai/v1`、`/api/openai/v1` 出 OpenAI 体,其余(含 `/claude/v1`、
  *   `/api/claude/v1`、`/kiro`、`/admin`、插件路由)出 Claude 体。
- * - 状态:413 → `request_too_large`;其它 4xx(请求体解析失败等)→ 400 `invalid_request_error`;
- *   其余 → 500 `api_error`。文案全是固定的中性句子,绝不拼 `err.message`。
+ * - 状态:只有 Fastify 自己的错误(`code` 以 `FST_ERR_` 开头)按它的 statusCode 分:
+ *   413 → `request_too_large`,其它 4xx(请求体解析失败等)→ 400 `invalid_request_error`。
+ *   其余一律 502 `api_error`。别的异常带的 `.status` / `.statusCode` 不可信:`KiroHttpError`、
+ *   axios 错误带的是**上游**的状态码,照它分会把上游 401/403 回成 400、还只记 warn。
+ *   例外:客户端在请求体传完之前断开时,Fastify 交来的是请求流的 `ECONNRESET`(它补了
+ *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,判据是请求流没正常读完
+ *   (`readableAborted`),按 400 处理、记 warn;响应也已经送不到了。
+ *   文案全是固定的中性句子,绝不拼 `err.message`。
+ * - 选 502 不选 500:落到这里的异常可能来自上游调用,也可能是网关自己的 bug,这里分不清。
+ *   AGENTS.md「错误流转」把上游 500/501/502/505+ 与 401/403 一律压成 502;模型路由对非
+ *   ProviderError 的兜底(`claude/error-mapper.ts` `classifyProviderError` 末尾)也回 502 + 同一句
+ *   文案。全局兜底与它们取同一个答案,客户端看到的「没分类的失败」只有一种。
  * - 日志:客户端造成的 4xx 记 warn,不记 error(日志守卫「网关自己造成的结果不记 error」同理:
- *   不是服务端故障就不该触发告警);500 是真实故障,记 error 并带上原始异常。
+ *   不是服务端故障就不该触发告警);502 是真实故障,记 error 并带上原始异常。
  */
 
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
@@ -43,16 +53,25 @@ function isOpenAiPath(url: string): boolean {
   return OPENAI_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
 
-function classify(error: FastifyError): ErrorOutcome {
-  const raw = error.statusCode ?? (error as { status?: unknown }).status;
-  if (raw === 413) {
-    return { status: 413, type: 'request_too_large', message: TOO_LARGE_MESSAGE };
+function isFastifyError(error: FastifyError): boolean {
+  return typeof error.code === 'string' && error.code.startsWith('FST_ERR_');
+}
+
+function classify(error: FastifyError, request: FastifyRequest): ErrorOutcome {
+  if (isFastifyError(error)) {
+    const status = error.statusCode;
+    if (status === 413) {
+      return { status: 413, type: 'request_too_large', message: TOO_LARGE_MESSAGE };
+    }
+    if (typeof status === 'number' && status >= 400 && status < 500) {
+      const message = CLIENT_ERROR_MESSAGES[error.code] ?? 'Invalid request.';
+      return { status: 400, type: 'invalid_request_error', message };
+    }
   }
-  if (typeof raw === 'number' && raw >= 400 && raw < 500) {
-    const message = (error.code && CLIENT_ERROR_MESSAGES[error.code]) || 'Invalid request.';
-    return { status: 400, type: 'invalid_request_error', message };
+  if (request.raw.readableAborted) {
+    return { status: 400, type: 'invalid_request_error', message: 'Invalid request.' };
   }
-  return { status: 500, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
+  return { status: 502, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
 }
 
 export function gatewayErrorHandler(
@@ -60,10 +79,10 @@ export function gatewayErrorHandler(
   request: FastifyRequest,
   reply: FastifyReply,
 ): void {
-  const outcome = classify(error);
+  const outcome = classify(error, request);
   const log = getLogger();
   const detail = error instanceof Error ? error.message : String(error);
-  if (outcome.status === 500) {
+  if (outcome.status >= 500) {
     log.error({ msg: 'unhandled route error', err: error });
     // 请求日志(/admin)的内部原因列,只给管理员看,不上 wire。
     noteRequestErrorDetail(detail);
