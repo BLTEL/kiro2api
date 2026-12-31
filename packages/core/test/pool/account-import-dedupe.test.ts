@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import axios from 'axios';
+import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
@@ -49,6 +50,26 @@ afterEach(() => {
   vi.restoreAllMocks();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/** A kiro-cli style SQLite store in the temp dir holding `refreshToken` (or a corrupt token row). */
+function fakeKiroCliDb(refreshToken: string | 'corrupt'): string {
+  const dbPath = path.join(dir, 'kiro-cli.sqlite3');
+  const db = new Database(dbPath);
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS auth_kv (key TEXT PRIMARY KEY, value TEXT)');
+    const value =
+      refreshToken === 'corrupt'
+        ? '{not json'
+        : JSON.stringify({ access_token: 'a', refresh_token: refreshToken, region: 'us-east-1' });
+    db.prepare('INSERT OR REPLACE INTO auth_kv (key, value) VALUES (?, ?)').run(
+      'kirocli:odic:token',
+      value,
+    );
+  } finally {
+    db.close();
+  }
+  return dbPath;
+}
 
 /** Accounts in the file on disk, read back by a fresh store. */
 function savedNames(): string[] {
@@ -107,6 +128,39 @@ describe('AccountPool.addAccount: a refresh token already in the pool', () => {
     });
     expect(again.error).toMatch(/already exists in account "kiro-cli \(SQLite\)"/);
     expect(pool.list()).toHaveLength(1);
+  });
+
+  it('is refused when kiro-cli has since written that token to SQLite', async () => {
+    const dbPath = fakeKiroCliDb('cli-old');
+    const pool = new AccountPool(config, store, {
+      credentials: credentials('cli-old'),
+      source: { dbPath, extraFields: {} },
+    });
+    fakeKiroCliDb('cli-new'); // kiro-cli refreshed on its own; the pool still holds cli-old
+    const again = await pool.addAccount({ source: 'import', credentials: credentials('cli-new') });
+    expect(again).toMatchObject({ duplicate: true, id: 'kiro-cli' });
+    expect(again.error).toMatch(/already exists in account "kiro-cli \(SQLite\)"/);
+    expect(pool.list()).toHaveLength(1);
+  });
+
+  it('adds the account when the kiro-cli SQLite store cannot be read', async () => {
+    const pool = new AccountPool(config, store, {
+      credentials: credentials('cli-old'),
+      source: { dbPath: fakeKiroCliDb('corrupt'), extraFields: {} },
+    });
+    const added = await pool.addAccount({ source: 'import', credentials: credentials('other') });
+    expect(added.verified).toBe(true);
+    expect(pool.list()).toHaveLength(2);
+  });
+
+  it('two imports of one token at the same time add one account', async () => {
+    const pool = new AccountPool(config, store);
+    const results = await Promise.all([
+      pool.addAccount({ name: 'x', source: 'import', credentials: credentials() }),
+      pool.addAccount({ name: 'y', source: 'import', credentials: credentials() }),
+    ]);
+    expect(results.map((r) => r.duplicate === true)).toEqual([false, true]);
+    expect(pool.list().map((a) => a.name)).toEqual(['x']);
   });
 
   it('a different refresh token is still added', async () => {

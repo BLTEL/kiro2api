@@ -103,6 +103,7 @@ import type { KiroCredentials } from '../kiro/model/credentials.js';
 import type { UsageBreakdown, UsageLimitsResponse } from '../kiro/model/usage-limits.js';
 import { cachedPrefixTokens, type PromptShape } from '../kiro/prompt-cache.js';
 import { ProviderError } from '../kiro/provider-error.js';
+import { reloadFromSqlite, type SqliteCredentialSource } from '../kiro/sqlite-credentials.js';
 import {
   type CredentialPersistence,
   RefreshTokenInvalidError,
@@ -516,10 +517,13 @@ export class AccountPool implements TokenSource {
   /** Quota queries the pool started on its own, one per account. */
   readonly #quotaChecks = new Map<string, Promise<void>>();
   #sweepTimer: NodeJS.Timeout | undefined;
+  /** kiro-cli's SQLite store; re-read for duplicate checks, kiro-cli may have refreshed the token. */
+  readonly #kiroCliSource: SqliteCredentialSource | undefined;
 
   constructor(config: Config, store: AccountStore, kiroCli?: LoadedCredentials) {
     this.#config = config;
     this.#store = store;
+    this.#kiroCliSource = kiroCli?.source;
     let renamed = false;
     for (const account of store.list()) {
       if (account.source === KIRO_CLI_ACCOUNT_ID) continue;
@@ -1006,10 +1010,11 @@ export class AccountPool implements TokenSource {
   /**
    * Keep an imported account even when its initial quota check fails.
    *
-   * A refresh token some account already holds (disabled and kiro-cli accounts included) is
-   * refused: two accounts refreshing one token invalidate each other. Nothing is added; the
-   * result is `duplicate`, carries the holder's id and names it. The check runs before the
-   * first `await`, so two imports of one token at the same time cannot both pass it.
+   * A refresh token some account already holds (disabled and kiro-cli accounts included; for
+   * kiro-cli also the token in its SQLite now) is refused: two accounts refreshing one token
+   * invalidate each other. Nothing is added; the result is `duplicate`, carries the holder's id
+   * and names it. The check is synchronous and runs before the first `await`, so two imports of
+   * one token at the same time cannot both pass it.
    */
   async addAccount(
     input: NewAccount,
@@ -1069,7 +1074,24 @@ export class AccountPool implements TokenSource {
       const held = s.manager.credentials().refreshToken;
       if (held && constantTimeEq(held, refreshToken)) return s;
     }
+    const cli = this.#slots.get(KIRO_CLI_ACCOUNT_ID);
+    const onDisk = cli && this.#kiroCliDiskRefreshToken();
+    if (onDisk && constantTimeEq(onDisk, refreshToken)) return cli;
     return undefined;
+  }
+
+  /**
+   * The refresh token in kiro-cli's SQLite right now, read-only. kiro-cli refreshes and writes
+   * back on its own while the pool still holds the old one. Unreadable = not compared: a broken
+   * store must not fail an import.
+   */
+  #kiroCliDiskRefreshToken(): string | undefined {
+    if (!this.#kiroCliSource) return undefined;
+    try {
+      return reloadFromSqlite(this.#kiroCliSource)?.credentials.refreshToken;
+    } catch {
+      return undefined;
+    }
   }
 
   update(id: string, patch: { name?: string; enabled?: boolean; egress?: string }): boolean {
