@@ -181,8 +181,9 @@ export type RequestAuditDecision =
        */
       readonly status: number;
       /**
-       * Error message sent to the client verbatim, cut to 500 characters. Keep it
-       * neutral: no category, matched keyword, hash or service name.
+       * Error message sent to the client verbatim, cut to 500 code points (never
+       * splitting a surrogate pair). Keep it neutral: no category, matched
+       * keyword, hash or service name.
        */
       readonly message: string;
       /**

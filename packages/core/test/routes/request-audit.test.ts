@@ -457,6 +457,20 @@ describe('request audit: what the handler sees', () => {
 });
 
 describe('request audit: a plugin message that is far too long', () => {
+  it('is cut by code points, so no half surrogate reaches the client or the request log', async () => {
+    const message = `${'a'.repeat(499)}\u{1F600}tail`;
+    const h = await build(() => ({ action: 'reject', status: 400, message, label: LABEL }));
+    const res = await post(h, '/claude/v1/messages', ENDPOINTS[0]!.body(true), 'emo00001');
+    expect(res.statusCode).toBe(400);
+    const sent = (res.json() as { error: { message: string } }).error.message;
+    expect(sent).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(sent).toBe(`${'a'.repeat(499)}\u{1F600}`);
+    // The raw bytes must not carry a lone surrogate either (JSON escapes it as \ud83d).
+    expect(res.payload.toLowerCase()).not.toMatch(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f])/);
+    await vi.waitFor(() => expect(h.drafts).toHaveLength(1));
+    expect(h.drafts[0]!.errorMessage).toBe(sent);
+  });
+
   it('is cut to 500 characters on the wire and in the request log', async () => {
     const huge = 'x'.repeat(1_000_000);
     const h = await build(() => ({ action: 'reject', status: 400, message: huge, label: LABEL }));

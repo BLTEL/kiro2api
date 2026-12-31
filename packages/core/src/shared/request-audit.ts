@@ -42,11 +42,24 @@ export const REQUEST_AUDIT_TIMEOUT_MS = 10_000;
 export const REQUEST_AUDIT_TIMEOUT_LABEL = 'hook_timeout';
 
 /**
- * Longest message a rejecting plugin can put on the wire. It is sent verbatim, so an
- * unbounded one would let a plugin ship megabytes to the client (and into the admin
- * request log) on every refusal.
+ * Longest message a rejecting plugin can put on the wire, in code points. It is sent
+ * verbatim, so an unbounded one would let a plugin ship megabytes to the client (and
+ * into the admin request log) on every refusal.
  */
 const MAX_MESSAGE_LENGTH = 500;
+
+/**
+ * Cut `text` to `MAX_MESSAGE_LENGTH` **code points**, same unit as the tool-description
+ * cap in `convertTools`. A UTF-16 `slice` would split a surrogate pair at the boundary
+ * and send half of one, which clients render as a replacement character. UTF-16 .length
+ * is always >= the code-point count, so the cheap check skips the common case without
+ * materializing a code-point array for every refusal.
+ */
+function capMessage(text: string): string {
+  if (text.length <= MAX_MESSAGE_LENGTH) return text;
+  const chars = [...text];
+  return chars.length > MAX_MESSAGE_LENGTH ? chars.slice(0, MAX_MESSAGE_LENGTH).join('') : text;
+}
 
 const MAX_LABEL_LENGTH = 64;
 const MAX_AUDIT_VALUE_LENGTH = 200;
@@ -101,7 +114,7 @@ export function normalizeRejection(
 ): RequestAuditRejection {
   const message =
     typeof decision.message === 'string' && decision.message.trim() !== ''
-      ? decision.message.slice(0, MAX_MESSAGE_LENGTH)
+      ? capMessage(decision.message)
       : REQUEST_AUDIT_DEFAULT_MESSAGE;
   return {
     plugin,

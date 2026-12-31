@@ -204,6 +204,39 @@ describe('HookBus.runRequestAudit', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('cuts by code points, never leaving half a surrogate pair', async () => {
+    const bus = new HookBus();
+    // 499 plain chars + one emoji: a UTF-16 slice(0, 500) would keep the high surrogate only.
+    const message = `${'a'.repeat(499)}\u{1F600}tail`;
+    bus.registerRequestAudit('p', () => ({
+      action: 'reject',
+      status: 400,
+      message,
+      label: 'emoji',
+    }));
+    const outcome = await bus.runRequestAudit(() => EVENT);
+    const sent = outcome?.rejection?.message ?? '';
+    expect(sent).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect([...sent]).toHaveLength(500);
+    expect(sent).toBe(`${'a'.repeat(499)}\u{1F600}`);
+    expect(sent.endsWith('\u{1F600}')).toBe(true);
+  });
+
+  it('drops an emoji that would not fit whole rather than splitting it', async () => {
+    const bus = new HookBus();
+    const message = `${'a'.repeat(498)}\u{1F600}\u{1F600}tail`;
+    bus.registerRequestAudit('p', () => ({
+      action: 'reject',
+      status: 400,
+      message,
+      label: 'emoji',
+    }));
+    const outcome = await bus.runRequestAudit(() => EVENT);
+    const sent = outcome?.rejection?.message ?? '';
+    expect(sent).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(sent).toBe(`${'a'.repeat(498)}\u{1F600}\u{1F600}`);
+  });
+
   it('a long message is cut to 500 characters', async () => {
     const bus = new HookBus();
     bus.registerRequestAudit('p', () => ({
