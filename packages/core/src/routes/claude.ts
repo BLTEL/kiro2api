@@ -68,7 +68,9 @@ export async function registerClaudeRoutes(
 ): Promise<void> {
   await fastify.register(fastifyCors, corsOptions);
 
-  fastify.addHook('preHandler', createApiKeyAuthHook(deps.apiKey));
+  // 鉴权在 onRequest:读请求体之前就拒掉没带 / 带错 Key 的请求(挂 preHandler 会先读完、解析完
+  // 最大到上限的请求体再回 401,超限时回的还是 413)。cors 先注册,预检照常在它的 onRequest 里应答。
+  fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey));
 
   // `ClaudeRoutesDeps` is a structural supertype of `PostMessagesDeps` — the
   // extra `apiKey` field is harmless since interfaces aren't strict.

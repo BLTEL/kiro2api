@@ -128,7 +128,8 @@ export async function registerAdminRoutes(
 
   await app.register(
     async (api) => {
-      api.addHook('preHandler', createApiKeyAuthHook(deps.adminKey));
+      // onRequest:读请求体(如导入账号的大段 JSON)之前就鉴权。
+      api.addHook('onRequest', createApiKeyAuthHook(deps.adminKey));
       api.addHook('onSend', async (_request, reply, payload) => {
         reply.header('cache-control', 'no-store');
         return payload;

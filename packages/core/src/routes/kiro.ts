@@ -27,7 +27,8 @@ export async function registerKiroRoutes(
   fastify: FastifyInstance,
   deps: KiroRoutesDeps,
 ): Promise<void> {
-  fastify.addHook('preHandler', createApiKeyAuthHook(deps.apiKey));
+  // onRequest:读请求体之前就鉴权,与 claude / openai 路由一致。
+  fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey));
 
   fastify.get('/usage', async (_request: FastifyRequest, reply: FastifyReply) => {
     const log = getLogger();

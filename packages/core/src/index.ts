@@ -412,10 +412,9 @@ async function main(): Promise<void> {
 
   // 7. 路由注册
   //
-  // 三组路由各自走独立的 `fastify.register` 作用域，prefix 和 preHandler
-  // 都由这里集中定义，让 index.ts 成为所有 URL 路径的唯一索引。每个 plugin
-  // 作用域内的 preHandler 只影响该作用域内的路由，所以 health（无鉴权）
-  // 和 Claude/Kiro（有鉴权）之间是互不影响的。
+  // 各组路由各自走独立的 `fastify.register` 作用域，prefix 由这里集中定义，让 index.ts
+  // 成为所有 URL 路径的唯一索引。鉴权 hook(onRequest)由各路由文件挂在自己的作用域里，
+  // 只影响该作用域内的路由，所以 health（无鉴权）和 Claude/OpenAI/Kiro（有鉴权）互不影响。
   await app.register(registerHealthRoutes);
 
   // 两组下游兼容路由共用同一套 handler 依赖，只在 /api 作用域多打一个请求级
