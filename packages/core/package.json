@@ -38,6 +38,7 @@
     "@kiro2claude/plugin-api": "workspace:*",
     "@kiro2claude/plugin-derived": "workspace:*",
     "@kiro2claude/plugin-metering": "workspace:*",
+    "@kiro2claude/plugin-security-audit": "workspace:*",
     "axios": "^1.15.0",
     "better-sqlite3": "^11.10.0",
     "crc-32": "^1.2.2",

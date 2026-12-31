@@ -56,6 +56,9 @@ importers:
       '@kiro2claude/plugin-metering':
         specifier: workspace:*
         version: link:../plugin-metering
+      '@kiro2claude/plugin-security-audit':
+        specifier: workspace:*
+        version: link:../plugin-security-audit
       axios:
         specifier: ^1.15.0
         version: 1.18.1

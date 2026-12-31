@@ -132,6 +132,20 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 - `input_tokens` 恒为 2，其余按 `KIRO2CLAUDE_CACHE_SIM_READ_RATIO`（默认 0.8）分成缓存读和缓存写，读向下取整、余数归写。
 - **报的数和上游真实缓存无关**，是按比例合成出来的。不要拿它判断缓存命中率，也不要拿它算成本 —— 毛利只能看请求日志里的精确数对 credits。
 
+## 内容审核（security-audit 插件）
+
+内置插件 `security-audit` 默认关闭。打开（`KIRO2CLAUDE_SECURITY_AUDIT_ENABLED=true`）后，在请求发上游之前检查本轮用户文字（默认只审 `claude-opus-5.5` / `claude-sonnet-5.5`，`MODELS` 可改）：
+
+- **本地关键词**：名单文件放在仓库外，用 `KEYWORDS_FILE` 指定；JSON（分类名 → 字符串数组）或每行一条纯文本（`#` 开头为注释）。空示例见 [docs/security-audit-keywords.example.txt](docs/security-audit-keywords.example.txt)。仓库不提供真实名单。
+- **凭据扫描**：按值、绑定和邻近佐证判断“出现了凭据值”，而不是“提到了字段名”；`CREDENTIAL_SCAN_MIN_INDICATORS`（2–4，默认 2）控制严格度。
+- **审核接口**：OpenAI 兼容的 `POST {API_BASE_URL}/v1/moderations`（默认 `https://api.openai.com`，模型 `omni-moderation-latest`）。把去掉 `<system-reminder>` 开头文本块的本轮文字截到 `MAX_TEXT_CHARS`（默认 12000）后送审；关键词和凭据扫描查全文、不截断。审核请求不走号池出口，只直连或用 `API_PROXY_URL` 单独配置的代理，不读 HTTP(S)_PROXY。
+
+命中后：`MODE=observe`（默认）只记录、放行，审核接口在后台查（队列 1000 条、4 个 worker）；`MODE=pre_block` 同步等待审核，命中回 400（`REJECT_STATUS` / `REJECT_MESSAGE` 可改，文案应中性）。审核接口失败默认放行（`FAIL_MODE=open`），可改成 `closed` 拒绝。审核接口判出的命中会记入 hash 黑名单并缓存，之后同样的文字不再调审核接口。日志和持久化只记结论、类别和文字哈希前 12 位，不存原文。
+
+开启审核接口意味着本轮用户文字会发给配置的第三方服务；启用前确认提供方和数据使用要求。全部配置与默认值见 `.env.example` 的 security-audit 一节。
+
+回滚：设 `KIRO2CLAUDE_SECURITY_AUDIT_ENABLED=false` 重启；`DB_FILE` 是单独的 SQLite 文件，可以直接删除。
+
 ## 思考（thinking）怎么控制
 
 思考在 Kiro 里是请求参数，不是单独的模型，所以模型列表里没有 `-thinking` 版本。规则很简单：

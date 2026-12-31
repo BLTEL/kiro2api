@@ -50,7 +50,7 @@ export default new MyPlugin();
 
 ## 发现机制
 
-core 启动时只扫描 core 所在的那一个 `node_modules`(开发态 `packages/core/node_modules`,镜像 `/app/node_modules`)的第一层与 `@scope/` 下一层,不递归;`package.json` 带 `kiro2claude-plugin` keyword 的包按包名 `import`。内置插件(`metering` / `derived`)是 `@kiro2claude/core` 的依赖,走同一条路径被发现,与第三方插件无区别。`KIRO2CLAUDE_PLUGIN_ROOT` 可以换扫描根,但 `import` 仍从 core 自身的位置解析,插件包必须装在 core 解析得到的 `node_modules` 里。
+core 启动时只扫描 core 所在的那一个 `node_modules`(开发态 `packages/core/node_modules`,镜像 `/app/node_modules`)的第一层与 `@scope/` 下一层,不递归;`package.json` 带 `kiro2claude-plugin` keyword 的包按包名 `import`。内置插件(`metering` / `derived` / `security-audit`)是 `@kiro2claude/core` 的依赖,走同一条路径被发现,与第三方插件无区别。`KIRO2CLAUDE_PLUGIN_ROOT` 可以换扫描根,但 `import` 仍从 core 自身的位置解析,插件包必须装在 core 解析得到的 `node_modules` 里。
 
 失败隔离到单个插件:import 失败、没有合法默认导出、`apiVersion` 不符、`register()` 抛错,都是打 warn、跳过该插件、其余照常,core 自身的路由始终可用。三个例外:
 
@@ -229,6 +229,7 @@ OpenAI 端点并入 `addExtension` 的扩展;`overrideStandardField` 只取 `cac
 
 - [`packages/examples/echo-plugin/`](../packages/examples/echo-plugin) —— 最小契约示范
 - [`packages/plugin-metering/`](../packages/plugin-metering/)、[`packages/plugin-derived/`](../packages/plugin-derived/) —— 内置插件,同样只经契约接入
+- [`packages/plugin-security-audit/`](../packages/plugin-security-audit/) —— 用 `onRequestAudit` 在请求发上游前审内容（本地关键词/凭据扫描 + 审核接口），支持 observe / pre_block
 
 ## 许可证
 

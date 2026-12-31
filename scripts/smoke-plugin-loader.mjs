@@ -21,7 +21,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
 
 // --expect-plugin=<name> (or `--expect-plugin <name>`): assert a plugin with
-// this name was discovered. Absent → no assertion.
+// this name was discovered. Absent → only the built-in plugin assertion runs.
 let expectPlugin;
 const expectArg = process.argv.find((a) => a.startsWith('--expect-plugin'));
 if (expectArg) {
@@ -84,6 +84,19 @@ console.log(`\n=== Loader ran: discovered ${discovered.length} plugin(s) ===`);
 for (const { plugin, source } of discovered) {
   console.log(`  - ${plugin.name}@${plugin.version} (${source})`);
 }
+
+// Built-in plugins ship as core dependencies (dev: workspace links under core's
+// node_modules; container: pnpm deploy's flattened node_modules). All of them
+// must be discoverable in every layout; --expect-plugin adds one more check.
+const builtins = ['metering', 'derived', 'security-audit'];
+const missingBuiltins = builtins.filter(
+  (name) => !discovered.some(({ plugin }) => plugin.name === name),
+);
+if (missingBuiltins.length > 0) {
+  console.error(`\n[FAIL] built-in plugin(s) not discovered: ${missingBuiltins.join(', ')}`);
+  process.exit(1);
+}
+console.log(`\n[PASS] built-in plugins discovered: ${builtins.join(', ')}`);
 
 // Container gate: assert the expected plugin is present.
 if (expectPlugin) {
