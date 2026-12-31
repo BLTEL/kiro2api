@@ -13,10 +13,13 @@ import fastifyCors from '@fastify/cors';
 import type { FastifyInstance } from 'fastify';
 
 import { countTokens, createPostMessages, getModels } from '../claude/handlers.js';
+import type { ClientKeyStore } from '../keys/client-key-store.js';
+import { withClientKeyUsage } from '../keys/client-key-usage.js';
 import type { KiroProvider } from '../kiro/provider.js';
 import { DEFAULT_REQUEST_BODY_LIMIT_MB } from '../model/schemas/config-schema.js';
 import type { HookBus } from '../plugin-host/index.js';
 import { createApiKeyAuthHook } from '../shared/auth-hook.js';
+import { createErrorResponse } from '../shared/errors.js';
 import { withRequestLog } from '../shared/request-log.js';
 
 /** Request body limit when `deps.bodyLimit` is unset (bytes; same default as `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB`). */
@@ -36,8 +39,13 @@ const corsOptions = {
 };
 
 export interface ClaudeRoutesDeps {
-  /** API key used to authenticate incoming requests */
+  /** API key used to authenticate incoming requests (the system key) */
   apiKey: string;
+  /**
+   * Client keys besides the system key (multi-key mode: pool with an admin key). Unset = only
+   * `apiKey` is accepted. See `shared/auth-hook.ts` and `keys/client-key-usage.ts`.
+   */
+  clientKeys?: ClientKeyStore;
   /** KiroProvider used to call the upstream API */
   kiroProvider: KiroProvider;
   /** Whether to extract thinking blocks from non-streaming responses */
@@ -70,14 +78,19 @@ export async function registerClaudeRoutes(
 
   // 鉴权在 onRequest:读请求体之前就拒掉没带 / 带错 Key 的请求(挂 preHandler 会先读完、解析完
   // 最大到上限的请求体再回 401,超限时回的还是 413)。cors 先注册,预检照常在它的 onRequest 里应答。
-  fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey));
+  fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey, deps.clientKeys));
 
   // `ClaudeRoutesDeps` is a structural supertype of `PostMessagesDeps` — the
   // extra `apiKey` field is harmless since interfaces aren't strict.
   const postMessagesHandler = createPostMessages(deps);
   const bodyLimit = deps.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES;
 
+  // 只有计费路由查 Key 的额度、记用量;/models 和 count_tokens 不拦。
   fastify.get('/models', getModels);
-  fastify.post('/messages', { bodyLimit }, withRequestLog(postMessagesHandler));
+  fastify.post(
+    '/messages',
+    { bodyLimit },
+    withRequestLog(withClientKeyUsage(deps.clientKeys, createErrorResponse, postMessagesHandler)),
+  );
   fastify.post('/messages/count_tokens', { bodyLimit }, countTokens);
 }

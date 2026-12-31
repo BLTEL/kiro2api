@@ -5,7 +5,8 @@
  *
  * Authentication reuses the main `KIRO2CLAUDE_API_KEY` via the shared
  * `createApiKeyAuthHook` — no separate admin key because these endpoints are
- * read-only and expose the same scope as the Claude routes.
+ * read-only. Only the system key: the usage limits are the whole backend's (the
+ * pool's total in pool mode), so client keys (multi-key mode) get 401 here.
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -27,7 +28,7 @@ export async function registerKiroRoutes(
   fastify: FastifyInstance,
   deps: KiroRoutesDeps,
 ): Promise<void> {
-  // onRequest:读请求体之前就鉴权,与 claude / openai 路由一致。
+  // onRequest:读请求体之前就鉴权,与 claude / openai 路由一致。不传客户端 Key:只认系统 Key。
   fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey));
 
   fastify.get('/usage', async (_request: FastifyRequest, reply: FastifyReply) => {

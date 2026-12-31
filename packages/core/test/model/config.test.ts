@@ -41,6 +41,13 @@ describe('loadConfigFromEnv', () => {
     expect(config.loginLicense).toBe('pro');
   });
 
+  it('reads KIRO2CLAUDE_CLIENT_KEYS_FILE; unset leaves the default to the caller', () => {
+    process.env.KIRO2CLAUDE_API_KEY = 'sk-test';
+    expect(loadConfigFromEnv().clientKeysFile).toBeUndefined();
+    process.env.KIRO2CLAUDE_CLIENT_KEYS_FILE = '/data/keys.json';
+    expect(loadConfigFromEnv().clientKeysFile).toBe('/data/keys.json');
+  });
+
   it('parses KIRO2CLAUDE_PORT as integer', () => {
     process.env.KIRO2CLAUDE_API_KEY = 'sk-test';
     process.env.KIRO2CLAUDE_PORT = '3000';

@@ -85,6 +85,19 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 - 缓存读和缓存写是根据 credits 反推的估算值，Kiro 上游不直接报告缓存。
 - 存在 accounts 文件同目录的 `requests.db`（SQLite），默认保留 30 天。
 
+## 多个客户端 Key
+
+号池模式（设置了 `KIRO2CLAUDE_ADMIN_KEY`）下，除了 `KIRO2CLAUDE_API_KEY`，还可以给不同的人或程序各发一个 Key：
+
+- 每个 Key 单独统计用量：Kiro credits，以及成功、失败两栏的调用次数和 token。上游已经扣费的失败请求和中途断开的请求也计入 credits。
+- 可以给 Key 设积分上限，单位是 Kiro credits。已用达到上限后，这个 Key 的对话请求回 402 `billing_error`，`/models` 和 `count_tokens` 不受影响。用量一直累加，手动重置才清零。
+- 上限是软上限：达到上限那一刻已经在处理的请求照常完成并计入，并发时会略微超出。
+- 停用的 Key 和不认识的 Key 一样回 401。
+- 用这些 Key 的请求，回复的 usage 里不带插件的扩展字段（如 `kiro_metering`），`/kiro/usage` 也只认 `KIRO2CLAUDE_API_KEY`，因为这些数据是整个号池的。
+- 两个 Key 用同一个会话 ID，到上游也是两个会话。
+- Key 存在 accounts 文件同目录的 `client-keys.json`（用 `KIRO2CLAUDE_CLIENT_KEYS_FILE` 改位置），只存 SHA-256 摘要，不存明文，权限 600。请求日志里记下每个请求用的是哪个 Key。
+- `KIRO2CLAUDE_API_KEY` 不在这个文件里，照旧可用，没有上限。没有这个文件时，行为和以前一样。
+
 ## 思考（thinking）怎么控制
 
 思考在 Kiro 里是请求参数，不是单独的模型，所以模型列表里没有 `-thinking` 版本。规则很简单：
@@ -118,6 +131,7 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 | `KIRO2CLAUDE_ACCOUNTS_FILE` | 账号文件路径，默认是工作目录下的 `accounts.json` |
 | `KIRO2CLAUDE_REQUEST_LOG_DAYS` | 请求日志保留天数，默认 30，设为 0 关闭 |
 | `KIRO2CLAUDE_REQUEST_LOG_FILE` | 请求日志文件，默认是 accounts 文件同目录的 `requests.db` |
+| `KIRO2CLAUDE_CLIENT_KEYS_FILE` | 客户端 Key 文件，默认是 accounts 文件同目录的 `client-keys.json`，见「多个客户端 Key」 |
 | `KIRO2CLAUDE_HOST` / `KIRO2CLAUDE_PORT` | 监听地址和端口，默认 `127.0.0.1:8080`，容器里要设成 `0.0.0.0` |
 | `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` | 请求体上限（MB），默认 50，范围 1–200，超出回 413 |
 
