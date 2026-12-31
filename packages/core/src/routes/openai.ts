@@ -15,10 +15,7 @@ import { createPostChatCompletions, getOpenAiModels } from '../openai/handlers.j
 import { createPostResponses } from '../openai/responses/handlers.js';
 import { createApiKeyAuthHook } from '../shared/auth-hook.js';
 import { withRequestLog } from '../shared/request-log.js';
-import type { ClaudeRoutesDeps } from './claude.js';
-
-/** Maximum request body size (50 MB) */
-const MAX_BODY_SIZE = 50 * 1024 * 1024;
+import { type ClaudeRoutesDeps, DEFAULT_BODY_LIMIT_BYTES } from './claude.js';
 
 const corsOptions = {
   origin: true,
@@ -32,21 +29,16 @@ export async function registerOpenAiRoutes(
 ): Promise<void> {
   await fastify.register(fastifyCors, corsOptions);
 
-  fastify.addHook('preHandler', createApiKeyAuthHook(deps.apiKey));
+  // 鉴权在 onRequest:读请求体之前就拒掉没带 / 带错 Key 的请求(挂 preHandler 会先读完、解析完
+  // 最大到上限的请求体再回 401,超限时回的还是 413)。cors 先注册,预检照常在它的 onRequest 里应答。
+  fastify.addHook('onRequest', createApiKeyAuthHook(deps.apiKey));
 
   // `ClaudeRoutesDeps` 是 `PostMessagesDeps` 的结构超集(多一个 apiKey)。
   const postChatCompletions = createPostChatCompletions(deps);
+  const bodyLimit = deps.bodyLimit ?? DEFAULT_BODY_LIMIT_BYTES;
 
   fastify.get('/models', getOpenAiModels);
-  fastify.post(
-    '/chat/completions',
-    { bodyLimit: MAX_BODY_SIZE },
-    withRequestLog(postChatCompletions),
-  );
+  fastify.post('/chat/completions', { bodyLimit }, withRequestLog(postChatCompletions));
   // Responses API(Codex CLI 走这条;wire_api=responses)。
-  fastify.post(
-    '/responses',
-    { bodyLimit: MAX_BODY_SIZE },
-    withRequestLog(createPostResponses(deps)),
-  );
+  fastify.post('/responses', { bodyLimit }, withRequestLog(createPostResponses(deps)));
 }

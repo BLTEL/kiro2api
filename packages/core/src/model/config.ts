@@ -3,6 +3,11 @@ import { envSchema, envToConfig, formatEnvError } from './schemas/config-schema.
 export interface Config {
   host: string;
   port: number;
+  /**
+   * 请求体上限(字节),超出回 413。由 `KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` 配置(默认 50 MB,
+   * 范围 1..200 MB);Fastify 实例级与模型路由级 `bodyLimit` 都取它。
+   */
+  requestBodyLimitBytes: number;
   region: string;
   authRegion?: string;
   apiRegion?: string;

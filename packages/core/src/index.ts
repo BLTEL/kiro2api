@@ -36,6 +36,7 @@ import { entryFromDraft, RequestLogStore } from './request-log/store.js';
 import { requestLogUsage } from './request-log/usage.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerClaudeRoutes } from './routes/claude.js';
+import { gatewayErrorHandler } from './routes/error-handler.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerKiroRoutes } from './routes/kiro.js';
 import { registerOpenAiRoutes } from './routes/openai.js';
@@ -363,10 +364,15 @@ async function main(): Promise<void> {
   // 算错。method/url 补进自定义那条 → 每请求一行,信息不减。
   const app = Fastify({
     loggerInstance: logger,
-    bodyLimit: 50 * 1024 * 1024, // 50 MB
+    bodyLimit: config.requestBodyLimitBytes, // KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB,默认 50 MB
     forceCloseConnections: 'idle',
     disableRequestLogging: true,
   });
+
+  // 6.1. 全局错误处理器:handler 没接住的异常 / 请求体解析失败 / 请求体超限,按路由前缀出
+  // Claude 或 OpenAI 错误体,文案中性、不带 err.message。必须在任何 app.register 之前设:
+  // 每条路由在定义时记下当时的处理器,之后再设对已定义的路由不生效。见 routes/error-handler.ts 头注释。
+  app.setErrorHandler(gatewayErrorHandler);
 
   // 6.5. 请求级上下文 hook：生成 reqId、包裹 AsyncLocalStorage、记录请求完成日志
   app.addHook('onRequest', (request, reply, done) => {
@@ -410,10 +416,9 @@ async function main(): Promise<void> {
 
   // 7. 路由注册
   //
-  // 三组路由各自走独立的 `fastify.register` 作用域，prefix 和 preHandler
-  // 都由这里集中定义，让 index.ts 成为所有 URL 路径的唯一索引。每个 plugin
-  // 作用域内的 preHandler 只影响该作用域内的路由，所以 health（无鉴权）
-  // 和 Claude/Kiro（有鉴权）之间是互不影响的。
+  // 各组路由各自走独立的 `fastify.register` 作用域，prefix 由这里集中定义，让 index.ts
+  // 成为所有 URL 路径的唯一索引。鉴权 hook(onRequest)由各路由文件挂在自己的作用域里，
+  // 只影响该作用域内的路由，所以 health（无鉴权）和 Claude/OpenAI/Kiro（有鉴权）互不影响。
   await app.register(registerHealthRoutes);
 
   // 两组下游兼容路由共用同一套 handler 依赖，只在 /api 作用域多打一个请求级
@@ -430,6 +435,7 @@ async function main(): Promise<void> {
     captureEmptyDir: config.captureEmptyDir,
     toolCallTextRescue: config.toolCallTextRescue,
     hookBus,
+    bodyLimit: config.requestBodyLimitBytes,
   };
 
   // 完整 wire 端点：usage 含 plugin 注入的扩展（如 `usage.kiro_metering`）。

@@ -36,6 +36,12 @@ import type { Config } from '../config.js';
  */
 export const DEFAULT_GPT_CONTEXT_WINDOW = 922_000;
 
+/**
+ * 请求体上限默认值(MB)。`KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB` 的 schema 默认值与模型路由在 deps
+ * 没带 `bodyLimit` 时的回退值(`routes/claude.ts` `DEFAULT_BODY_LIMIT_BYTES`)共用这一个数。
+ */
+export const DEFAULT_REQUEST_BODY_LIMIT_MB = 50;
+
 // ============================================================================
 // Field-level parsers
 // ============================================================================
@@ -183,6 +189,12 @@ function stringWithDefault(
 export const envSchema = z.object({
   KIRO2CLAUDE_HOST: stringWithDefault('127.0.0.1'),
   KIRO2CLAUDE_PORT: intField('KIRO2CLAUDE_PORT', 8080, { min: 1, max: 65535 }),
+  // 请求体上限(MB),超出回 413。Fastify 实例与模型路由共用;默认 50 = 可配置之前写死的值。
+  KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB: intField(
+    'KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB',
+    DEFAULT_REQUEST_BODY_LIMIT_MB,
+    { min: 1, max: 200 },
+  ),
   KIRO2CLAUDE_REGION: stringWithDefault('us-east-1'),
   KIRO2CLAUDE_AUTH_REGION: optionalString(),
   KIRO2CLAUDE_API_REGION: optionalString(),
@@ -301,6 +313,7 @@ export function envToConfig(env: ParsedEnv): Config {
   return {
     host: env.KIRO2CLAUDE_HOST,
     port: env.KIRO2CLAUDE_PORT,
+    requestBodyLimitBytes: env.KIRO2CLAUDE_REQUEST_BODY_LIMIT_MB * 1024 * 1024,
     region: env.KIRO2CLAUDE_REGION,
     authRegion: env.KIRO2CLAUDE_AUTH_REGION,
     apiRegion: env.KIRO2CLAUDE_API_REGION,
