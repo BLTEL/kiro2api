@@ -43,21 +43,31 @@ export interface AccountQuota {
   resetsAt?: string;
 }
 
+/** Where counting of the current period started (see `CreditAudit`). */
+export interface AuditPeriod {
+  /** Upstream usage at the start: what the account had used before counting began. */
+  baseline: number;
+  /**
+   * `stats.credits` at the start; our count this period = `stats.credits` − this. Kept as a
+   * snapshot rather than a running sum, so credits billed by a gateway version without the
+   * audit (a rollback) still count as ours after upgrading again.
+   */
+  creditsAtStart: number;
+  /** `quota.resetsAt` of the period; absent when the upstream gave none. */
+  resetsAt?: string;
+}
+
 /**
  * Our own credit count next to the upstream one, to spot an account that is also used
  * somewhere else (`auditCredits` in account-pool.ts). A period is one upstream quota cycle,
  * told apart by its reset time (`quota.resetsAt`, the upstream `nextDateReset`).
  */
 export interface CreditAudit {
-  /** Credits billed here in the current period, counted from when counting started. */
-  periodCredits: number;
   /**
-   * Upstream usage the account already had when counting started: when it joined the pool
-   * (its first successful quota query), or when a new period began. Absent = not started.
+   * Started at the account's first successful quota query (when it joined the pool, or the
+   * first one after upgrading), restarted when a new period begins. Absent = not started.
    */
-  baseline?: number;
-  /** `quota.resetsAt` of the period being counted; absent when the upstream gave none. */
-  periodResetsAt?: string;
+  period?: AuditPeriod;
   /** The last quota query: upstream usage, our count then, and gap = upstream − ours − baseline. */
   lastCheck?: { upstream: number; ours: number; gap: number; at: string };
   /** Quota queries in a row whose gap reached the threshold. */
@@ -114,7 +124,7 @@ export function emptyStats(): AccountStats {
 }
 
 export function emptyAudit(): CreditAudit {
-  return { periodCredits: 0, strikes: 0, usedElsewhere: false };
+  return { strikes: 0, usedElsewhere: false };
 }
 
 export class AccountStore {

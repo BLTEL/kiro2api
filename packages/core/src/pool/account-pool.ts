@@ -197,39 +197,45 @@ const AUDIT = {
 
 /**
  * Compare our credit count with a fresh upstream quota snapshot; returns whether the
- * used-elsewhere mark was set or cleared by this query.
+ * used-elsewhere mark was set or cleared by this query. `credits` is the account's lifetime
+ * `stats.credits` now.
  *
  * gap = upstream used − our count this period − baseline (upstream usage already there when
  * counting started). Upstream used = monthly plan usage + active extra grants' usage, since a
- * request may be billed to either. A query is over the line when gap ≥ max(30, 10 % of our
- * count); 3 in a row set the mark, one under the line clears it.
+ * request may be billed to either. Our count = `stats.credits` − its value when counting
+ * started. A query is over the line when gap ≥ max(30, 10 % of our count); 3 in a row set the
+ * mark, one under the line clears it.
  *
  * A period is one upstream quota cycle, told apart by `quota.resetsAt` (upstream
  * `nextDateReset`, which moves to the next reset when the cycle rolls over). On the first
- * query, or when the reset time changes, counting restarts: our count goes to 0 and the
- * baseline to the upstream usage now. Credits billed between the rollover and that query are
- * then in the baseline, so a rollover is never taken for use elsewhere. Without a reset time
- * from the upstream the period never changes.
+ * query, or when the reset time changes, counting restarts: the baseline becomes the upstream
+ * usage now and our count starts from 0. Credits billed between the rollover and that query
+ * are then in the baseline, so a rollover is never taken for use elsewhere. Without a reset
+ * time from the upstream the period never changes.
  */
 export function auditCredits(
   audit: CreditAudit,
   quota: NonNullable<StoredAccount['quota']>,
+  credits: number,
   now: number,
 ): 'marked' | 'cleared' | undefined {
   const upstream = quota.current + (quota.extra?.current ?? 0);
   const at = new Date(now).toISOString();
-  if (audit.baseline === undefined || audit.periodResetsAt !== quota.resetsAt) {
+  const period = audit.period;
+  if (!period || period.resetsAt !== quota.resetsAt) {
     const wasMarked = audit.usedElsewhere;
-    audit.periodCredits = 0;
-    audit.baseline = upstream;
-    audit.periodResetsAt = quota.resetsAt;
+    audit.period = {
+      baseline: upstream,
+      creditsAtStart: credits,
+      ...(quota.resetsAt !== undefined ? { resetsAt: quota.resetsAt } : {}),
+    };
     audit.lastCheck = { upstream, ours: 0, gap: 0, at };
     audit.strikes = 0;
     audit.usedElsewhere = false;
     return wasMarked ? 'cleared' : undefined;
   }
-  const ours = audit.periodCredits;
-  const gap = upstream - ours - audit.baseline;
+  const ours = credits - period.creditsAtStart;
+  const gap = upstream - ours - period.baseline;
   audit.lastCheck = { upstream, ours, gap, at };
   if (gap >= Math.max(AUDIT.minGap, ours * AUDIT.gapShare)) {
     audit.strikes++;
@@ -241,6 +247,30 @@ export function auditCredits(
   if (!audit.usedElsewhere) return undefined;
   audit.usedElsewhere = false;
   return 'cleared';
+}
+
+/** The credit audit as the admin page and `/admin/api/status` show it. */
+export interface AuditView {
+  /** Our count this period: `stats.credits` since counting started (0 before it started). */
+  periodCredits: number;
+  baseline?: number;
+  periodResetsAt?: string;
+  lastCheck?: CreditAudit['lastCheck'];
+  strikes: number;
+  usedElsewhere: boolean;
+}
+
+function auditView(account: StoredAccount): AuditView {
+  const audit = account.audit ?? emptyAudit();
+  const period = audit.period;
+  return {
+    periodCredits: period ? account.stats.credits - period.creditsAtStart : 0,
+    baseline: period?.baseline,
+    periodResetsAt: period?.resetsAt,
+    lastCheck: audit.lastCheck,
+    strikes: audit.strikes,
+    usedElsewhere: audit.usedElsewhere,
+  };
 }
 
 const KIRO_CLI_ACCOUNT_ID = 'kiro-cli';
@@ -344,7 +374,7 @@ export interface AccountView {
   egressDownUntil?: string;
   stats: StoredAccount['stats'];
   /** Our credit count against the upstream one this period (see `auditCredits`). */
-  audit: CreditAudit;
+  audit: AuditView;
 }
 
 export interface NewAccount {
@@ -637,8 +667,6 @@ export class AccountPool implements TokenSource {
     const slot = this.#slots.get(accountId);
     if (!slot || !Number.isFinite(credits)) return;
     slot.account.stats.credits += credits;
-    slot.account.audit ??= emptyAudit();
-    slot.account.audit.periodCredits += credits;
     const q = slot.account.quota;
     if (q) q.sinceCheck = (q.sinceCheck ?? 0) + credits;
     this.#store.scheduleSave();
@@ -784,7 +812,7 @@ export class AccountPool implements TokenSource {
         egress: egressOf(s.account.egress),
         egressDownUntil: downIso(egressOf(s.account.egress), now),
         stats: s.account.stats,
-        audit: s.account.audit ?? emptyAudit(),
+        audit: auditView(s.account),
       };
     });
   }
@@ -1130,14 +1158,14 @@ export class AccountPool implements TokenSource {
   #audit(slot: Slot, quota: NonNullable<StoredAccount['quota']>, now: number): void {
     slot.account.audit ??= emptyAudit();
     const audit = slot.account.audit;
-    const change = auditCredits(audit, quota, now);
+    const change = auditCredits(audit, quota, slot.account.stats.credits, now);
     if (!change) return;
     const fields = {
       account: slot.account.id,
       gap: audit.lastCheck?.gap,
       upstream: audit.lastCheck?.upstream,
       ours: audit.lastCheck?.ours,
-      baseline: audit.baseline,
+      baseline: audit.period?.baseline,
     };
     if (change === 'marked') {
       getLogger().warn({ msg: 'pool account credits used elsewhere', ...fields });

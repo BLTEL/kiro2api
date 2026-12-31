@@ -231,6 +231,32 @@ describe('credit audit: our count against the upstream one', () => {
     expect(auditOf(pool)).toMatchObject({ strikes: 2, usedElsewhere: false });
   });
 
+  it('a rollback to a gateway without the audit and back does not turn our own billing into a gap', async () => {
+    const { pool, store } = makePool(['a']);
+    const reset = nowS() + 10 * DAY_S;
+    quota.mockResolvedValue(usage(100, reset));
+    await pool.refreshQuota('a');
+    pool.recordCredits('a', 50);
+    store.saveNow();
+
+    // The older gateway keeps the audit object as it is and adds what it bills to stats only.
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw.accounts[0].stats.credits += 200;
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const again = new AccountStore(file);
+    again.load();
+    const back = new AccountPool(config, again);
+
+    quota.mockResolvedValue(usage(350, reset));
+    for (let i = 0; i < 3; i++) await back.refreshQuota('a');
+    expect(auditOf(back)).toMatchObject({
+      periodCredits: 250,
+      lastCheck: { upstream: 350, ours: 250, gap: 0 },
+      strikes: 0,
+      usedElsewhere: false,
+    });
+  });
+
   it('persists the audit, so a restart keeps counting where it was', async () => {
     const { pool, store } = makePool(['a']);
     const reset = nowS() + 10 * DAY_S;
@@ -241,7 +267,11 @@ describe('credit audit: our count against the upstream one', () => {
 
     const again = new AccountStore(file);
     again.load();
-    expect(again.get('a')?.audit).toMatchObject({ baseline: 100, periodCredits: 5 });
+    expect(again.get('a')?.audit).toMatchObject({ period: { baseline: 100, creditsAtStart: 7.5 } });
+    expect(auditOf(new AccountPool(config, again))).toMatchObject({
+      baseline: 100,
+      periodCredits: 5,
+    });
   });
 });
 
@@ -249,14 +279,15 @@ describe('accounts.json written before the credit audit', () => {
   it('loads, starts the pool, and gives the new fields their defaults', () => {
     const { pool, store } = makePool(['a', 'b']);
     expect(store.get('a')?.audit).toEqual(emptyAudit());
-    expect(emptyAudit()).toEqual({ periodCredits: 0, strikes: 0, usedElsewhere: false });
+    expect(emptyAudit()).toEqual({ strikes: 0, usedElsewhere: false });
     const view = pool.list().find((x) => x.id === 'a');
     expect(view?.stats).toMatchObject({ requests: 3, credits: 7.5 });
-    expect(view?.audit).toEqual(emptyAudit());
-    // No baseline yet: billing still adds up, and does not touch lifetime stats semantics.
+    expect(view?.audit).toEqual({ periodCredits: 0, strikes: 0, usedElsewhere: false });
+    // Not started yet: billing still adds up in the lifetime stats; the first quota query
+    // takes the upstream usage, these credits included, as the baseline.
     pool.recordCredits('a', 2);
     expect(pool.list().find((x) => x.id === 'a')?.stats.credits).toBe(9.5);
-    expect(pool.list().find((x) => x.id === 'a')?.audit?.periodCredits).toBe(2);
+    expect(pool.list().find((x) => x.id === 'a')?.audit?.periodCredits).toBe(0);
   });
 
   it('fills missing keys of a partial audit object', () => {
@@ -264,12 +295,12 @@ describe('accounts.json written before the credit audit', () => {
       file,
       JSON.stringify({
         version: 1,
-        accounts: [{ ...oldFormatAccount('a'), audit: { baseline: 7 } }],
+        accounts: [{ ...oldFormatAccount('a'), audit: { strikes: 1 } }],
       }),
     );
     const store = new AccountStore(file);
     store.load();
-    expect(store.get('a')?.audit).toEqual({ ...emptyAudit(), baseline: 7 });
+    expect(store.get('a')?.audit).toEqual({ ...emptyAudit(), strikes: 1 });
   });
 });
 
