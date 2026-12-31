@@ -4,7 +4,7 @@
 
 ## 项目一句话
 
-把 kiro-cli(Kiro 后端)包装成 Claude + OpenAI 双协议代理:Claude 全系 + GPT-5.6(Sol / Terra / Luna)走**完全相同**的上游,两个协议端点都可用。MIT;内置插件 `metering`(计量)、`derived`(credit 反演)。Node ≥ 22 / TypeScript / ESM NodeNext / Fastify / pnpm workspace。
+把 kiro-cli(Kiro 后端)包装成 Claude + OpenAI 双协议代理:Claude 全系 + GPT-5.6(Sol / Terra / Luna)走**完全相同**的上游,两个协议端点都可用。MIT;内置插件 `metering`(计量)、`derived`(credit 反演)、`security-audit`(请求前内容审核)。Node ≥ 22 / TypeScript / ESM NodeNext / Fastify / pnpm workspace。
 
 ## Monorepo 边界
 
@@ -13,10 +13,11 @@ packages/plugin-api/            契约包:types + abstract base class,0 runtime 
 packages/core/                  gateway runtime:HTTP 路由、plugin loader、token manager
 packages/plugin-metering/       注入 usage.kiro_metering
 packages/plugin-derived/        反演 Kiro credit → Anthropic token,注入 usage.kiro_derived
+packages/plugin-security-audit/  请求发上游前审内容(关键词/凭据/审核接口),默认关
 packages/examples/echo-plugin/  公开示范 plugin
 packages/core/test/manual/      手工探针(非 CI;部分打真实上游计费),清单见其 README
 tools/claude-code/ tools/codex/ 两款真实 CLI 的 Docker harness(非 runtime)
-docker/Dockerfile               单一发布镜像(core + 两个内置插件)
+docker/Dockerfile               单一发布镜像(core + 内置插件)
 .github/workflows/              ci.yml 全 workspace lint+typecheck+test;release.yml 发版
 ```
 
@@ -54,7 +55,7 @@ openai/                 OpenAI 兼容层:语义核心复用 claude,只做协议�
                         response-nonstream、handlers、types
 ```
 
-**依赖方向**(不得反向):`shared → kiro → claude → openai → routes → index`。`openai/ → claude/` 靠 review 约束,biome `noRestrictedImports` 只管两个内置插件。
+**依赖方向**(不得反向):`shared → kiro → claude → openai → routes → index`。`openai/ → claude/` 靠 review 约束,biome `noRestrictedImports` 只管内置插件。
 
 ## 找东西去哪里
 

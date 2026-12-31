@@ -1,0 +1,41 @@
+{
+  "name": "@kiro2claude/plugin-security-audit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pre-request content audit plugin: local keyword / credential scanning and OpenAI moderation checks; refuses or records flagged requests.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "clean": "rm -rf dist .tsbuildinfo *.tsbuildinfo"
+  },
+  "dependencies": {
+    "@kiro2claude/plugin-api": "workspace:*",
+    "axios": "^1.15.0",
+    "better-sqlite3": "^11.10.0",
+    "http-proxy-agent": "^7.0.2",
+    "https-proxy-agent": "^7.0.6",
+    "socks-proxy-agent": "^10.1.0"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.19.17",
+    "fastify": "^5.8.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  },
+  "keywords": [
+    "kiro2claude-plugin"
+  ],
+  "license": "MIT"
+}

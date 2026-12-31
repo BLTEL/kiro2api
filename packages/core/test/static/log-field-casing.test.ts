@@ -48,7 +48,11 @@ import { describe, expect, it } from 'vitest';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const SRC_ROOT = path.resolve(__dirname, '../../src');
+const SRC_ROOTS = [
+  path.resolve(__dirname, '../../src'),
+  path.resolve(__dirname, '../../../plugin-security-audit/src'),
+];
+const REPO_PACKAGES_ROOT = path.resolve(__dirname, '../../..');
 
 /**
  * Keys that are allowed to remain camelCase because they are framework-
@@ -134,7 +138,7 @@ function extractKeysFromFragment(fragment: string): string[] {
 function scanFile(absolutePath: string): Violation[] {
   const source = fs.readFileSync(absolutePath, 'utf-8');
   const lines = source.split('\n');
-  const relative = path.relative(SRC_ROOT, absolutePath).replaceAll(path.sep, '/');
+  const relative = path.relative(REPO_PACKAGES_ROOT, absolutePath).replaceAll(path.sep, '/');
   const violations: Violation[] = [];
 
   // Multi-line scan: track when we're inside a logger call's object literal.
@@ -222,7 +226,7 @@ function walkTsFiles(dir: string): string[] {
 
 describe('static guard: logger field casing', () => {
   it('test_no_camelcase_keys_in_logger_calls', () => {
-    const files = walkTsFiles(SRC_ROOT);
+    const files = SRC_ROOTS.flatMap((root) => walkTsFiles(root));
     expect(files.length).toBeGreaterThan(0);
 
     const allViolations: Violation[] = [];
