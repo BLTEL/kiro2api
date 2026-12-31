@@ -16,7 +16,8 @@
 #      里跑交互式 `kiro-cli chat --v3 "ping"`。录的是交互会话的身份:`--no-interactive` 的 origin /
 #      归因头 / UA 客户端名都不同,上游据此注入不同的系统前缀,而网关的流量是交互式 agent。
 #   3. Rust 外壳:临时把 `api.codewhisperer.service` 等 settings 指向 mock,跑
-#      `kiro-cli profile` 录它的 UA,结束即删除这些 settings。
+#      `kiro-cli profile` 录它的 UA;3.14.0 起 profile 只对 Pro 开放,没录到就改跑
+#      `whoami`(它发 GetUsageLimits),结束即删除这些 settings。
 #   4. 把捕获结果规范化、脱敏成 profile JSON。
 #
 # 前置条件:本机已安装并登录 kiro-cli(whoami 能通过),已安装 node(≥18)与 `script`(macOS 与
@@ -123,6 +124,28 @@ TUI_PID=""
 # 注意是 delete 而非恢复原值——脚本不保存原值，原本配过自定义 endpoint 的会丢。
 # 顶部声明，保证 trap 在脚本任意早期失败时引用都安全（set -u 下空数组也合法）。
 declare -a SET_KEYS=()
+
+# 3.14.0 的 KAS 会先发一条 agentMode=session-title 的 GAR(给会话起标题),再发真正的用户请求。
+# 等到真正的 GAR 再收 TUI,否则会拿 session-title 的 body / 头去填 fixture。
+cat > "$WORKDIR/gar-ready.cjs" <<'NODE_EOF'
+const fs = require('fs');
+try {
+  const raw = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  const ready = raw.some((r) => {
+    if (!String(r.headers['x-amz-target'] || '').endsWith('.GenerateAssistantResponse')) return false;
+    let body = {};
+    try { body = JSON.parse(r.bodyText || '{}'); } catch {}
+    const cs = body.conversationState || {};
+    const uim = (cs.currentMessage && cs.currentMessage.userInputMessage) || {};
+    const content = typeof uim.content === 'string' ? uim.content : '';
+    const mode = body.agentMode;
+    return mode !== 'session-title' && uim.modelId !== 'simple-task' && !content.startsWith('You write a short title');
+  });
+  process.exit(ready ? 0 : 1);
+} catch {
+  process.exit(1);
+}
+NODE_EOF
 
 # 收掉交互会话:结束 `script` 即关闭伪终端,TUI 收到挂断连带 KAS 子进程退出(raw 模式下 stdin EOF
 # 不一定送得到,不靠它);keepalive 一并杀掉
@@ -263,7 +286,7 @@ fi
       TERM="${TERM:-xterm-256color}" script "${SCRIPT_ARGS[@]}" >/dev/null 2>&1) &
 TUI_PID=$!
 for _ in $(seq 1 120); do
-  grep -q 'GenerateAssistantResponse' "$CAPTURE_FILE" 2>/dev/null && break
+  node "$WORKDIR/gar-ready.cjs" "$CAPTURE_FILE" 2>/dev/null && break
   kill -0 "$TUI_PID" 2>/dev/null || break
   sleep 0.25
 done
@@ -281,6 +304,12 @@ done
 if [[ "${#SET_KEYS[@]}" -gt 0 ]]; then
   echo "→ 触发 profile (捕获 Rust 外壳的 UA)"
   "$KIRO2CLAUDE_CLI_BIN" profile >/dev/null 2>&1 || true
+  # 3.14.0 起 profile 只对 Pro 账号开放(非 Pro 直接报错、不发请求);whoami 会发
+  # GetUsageLimits,同样走 Rust 外壳,用它补录 shell UA。
+  if ! grep -q 'aws-sdk-rust' "$CAPTURE_FILE" 2>/dev/null; then
+    echo "→ profile 没有产生外壳请求,改跑 whoami 捕获外壳 UA"
+    "$KIRO2CLAUDE_CLI_BIN" whoami >/dev/null 2>&1 || true
+  fi
 else
   echo "→ 跳过 Rust 外壳捕获(当前 kiro-cli 不接受 endpoint settings),shell UA 走内置兜底"
 fi
@@ -309,13 +338,32 @@ const isKas = (r) => /\baws-sdk-js\//.test(r.headers['user-agent'] || '');
 const isShell = (r) => /\baws-sdk-rust\//.test(r.headers['user-agent'] || '');
 const find = (pred, suffix) => raw.find((r) => pred(r) && String(r.headers['x-amz-target'] || '').endsWith(suffix));
 
-const gar = find(isKas, '.GenerateAssistantResponse');
+function parsedBody(r) {
+  try { return JSON.parse(r.bodyText || '{}') || {}; } catch { return {}; }
+}
+function isSessionTitleGar(r) {
+  const body = parsedBody(r);
+  const cs = body.conversationState || {};
+  const uim = (cs.currentMessage && cs.currentMessage.userInputMessage) || {};
+  const content = typeof uim.content === 'string' ? uim.content : '';
+  return (
+    body.agentMode === 'session-title' ||
+    uim.modelId === 'simple-task' ||
+    content.startsWith('You write a short title')
+  );
+}
+const gar = raw.find(
+  (r) =>
+    isKas(r) &&
+    String(r.headers['x-amz-target'] || '').endsWith('.GenerateAssistantResponse') &&
+    !isSessionTitleGar(r),
+);
 const mcp = find(isKas, '.InvokeMCP');
 const shellSample = raw.find(isShell);
 
 if (!gar) {
-  console.error('错误: 没有捕获到 KAS 的 GenerateAssistantResponse。kiro-cli 可能不支持 --v3,');
-  console.error('      或交互会话没起来 / 不认 KIRO_KAS_ENDPOINT(需 2.34.0+)。fixture 未写入。');
+  console.error('错误: 没有捕获到真正的 KAS GenerateAssistantResponse(3.14.0+ 会先发 session-title GAR)。');
+  console.error('      kiro-cli 可能不支持 --v3,或交互会话没起来 / 不认 KIRO_KAS_ENDPOINT(需 2.34.0+)。fixture 未写入。');
   process.exit(1);
 }
 
@@ -389,8 +437,9 @@ function redactUrl(p) {
 
 // 重试三件套：值随 attempt 变，抓包时点不同就抓到不同的值，进 fixture 只会制造无谓
 // 的 diff churn 并诱人「照 fixture 改代码」。owner 与格式证据在 `applyRetryHeaders`
-// （packages/core/src/kiro/retry-executor.ts）——加成员时两处同改。
-const RETRY_HEADERS = new Set(['amz-sdk-invocation-id', 'amz-sdk-request', 'x-kiro-attempt']);
+// （packages/core/src/kiro/retry-executor.ts）——加成员时两处同改。3.14.0 起
+// x-kiro-attempt 改名 x-amzn-kiro-attempt，两个名字都剔。
+const RETRY_HEADERS = new Set(['amz-sdk-invocation-id', 'amz-sdk-request', 'x-kiro-attempt', 'x-amzn-kiro-attempt']);
 // 每请求变化或由网关按请求填写的头,不进静态头
 const DYNAMIC_HEADERS = new Set(['authorization', 'host', 'content-length', 'x-amz-target', 'user-agent', 'x-amz-user-agent']);
 

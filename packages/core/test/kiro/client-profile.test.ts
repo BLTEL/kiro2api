@@ -61,7 +61,7 @@ describe('getKiroClientProfile', () => {
 
     // 交互会话的身份;非交互会话是 AI_EDITOR + 归因头 unrecognized
     expect(profile.kas.body.origin).toBe('KIRO_CLI');
-    expect(profile.kas.body.agentMode).toBe('vibe');
+    expect(profile.kas.body.agentMode).toBe('default-v2');
     expect(profile.kas.body.subagentAgentMode).toBe('general-task-execution');
     expect(profile.kas.body.agentTaskType).toBe('vibe');
     expect(profile.kas.body.chatTriggerType).toBe('MANUAL');

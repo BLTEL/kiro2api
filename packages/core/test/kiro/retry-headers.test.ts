@@ -3,7 +3,7 @@
  *
  * 真实 kiro-cli 2.21.1 在重试时会:同一逻辑调用复用一个 `amz-sdk-invocation-id`、
  * `attempt` 递增、第 2 次起 `amz-sdk-request` 多出 `ttl=`,并带 Kiro 自己的
- * `x-kiro-attempt: N;max=3`(2.21.1 新增)。网关此前把 attempt 写死成 1、且每次
+ * `x-amzn-kiro-attempt: N;max=3`(2.21.1 新增 `x-kiro-attempt`,3.14.0 改名)。网关此前把 attempt 写死成 1、且每次
  * 重试都换新 invocation-id——上游看到的每一次重试都是「全新的第一次请求」,
  * 重试语义整个丢失。
  *
@@ -67,13 +67,13 @@ function makeExecutor(statuses: number[], bodies: string[] = []) {
 }
 
 describe('kiro-cli 重试头', () => {
-  it('首次请求:attempt=1、无 ttl、带 x-kiro-attempt', async () => {
+  it('首次请求:attempt=1、无 ttl、带 x-amzn-kiro-attempt', async () => {
     const { executor, sent } = makeExecutor([200]);
     await executor.execute(makeRequest());
 
     expect(sent).toHaveLength(1);
     expect(sent[0]['amz-sdk-request']).toBe('attempt=1; max=3');
-    expect(sent[0]['x-kiro-attempt']).toBe('1;max=3');
+    expect(sent[0]['x-amzn-kiro-attempt']).toBe('1;max=3');
     const id = sent[0]['amz-sdk-invocation-id'];
     expect(isUuid(id) && uuidVersion(id) === 4).toBe(true);
   });
@@ -88,7 +88,7 @@ describe('kiro-cli 重试头', () => {
     expect(sent).toHaveLength(2);
     // 同一逻辑调用 —— invocation-id 必须复用,否则上游无从知道这是同一次调用的重试
     expect(sent[1]['amz-sdk-invocation-id']).toBe(sent[0]['amz-sdk-invocation-id']);
-    expect(sent[1]['x-kiro-attempt']).toBe('2;max=3');
+    expect(sent[1]['x-amzn-kiro-attempt']).toBe('2;max=3');
     expect(sent[1]['amz-sdk-request']).toMatch(/^ttl=\d{8}T\d{6}Z; attempt=2; max=3$/);
   });
 
@@ -99,7 +99,7 @@ describe('kiro-cli 重试头', () => {
 
     expect(sent[1]['amz-sdk-invocation-id']).not.toBe(sent[0]['amz-sdk-invocation-id']);
     // 新的逻辑调用,attempt 归 1
-    expect(sent[1]['x-kiro-attempt']).toBe('1;max=3');
+    expect(sent[1]['x-amzn-kiro-attempt']).toBe('1;max=3');
   });
 
   it('重试头由 executor 注入，buildHeaders 不必也不该产出它们', async () => {
@@ -119,7 +119,7 @@ describe('不走 executor 的端点:差异只在参数里', () => {
 
     expect(headers['amz-sdk-request']).toBe('attempt=1; max=1');
     // 没有该端点的抓包证据 → 不发,别顺手补一个没抓到过的头
-    expect(headers['x-kiro-attempt']).toBeUndefined();
+    expect(headers['x-amzn-kiro-attempt']).toBeUndefined();
   });
 
   it('OIDC refresh 是另一个服务:max=4,同一个 formatter', () => {
@@ -127,7 +127,7 @@ describe('不走 executor 的端点:差异只在参数里', () => {
     applyRetryHeaders(headers, 'inv-2', 1, { maxAttempts: 4, kiroAttemptHeader: false });
 
     expect(headers['amz-sdk-request']).toBe('attempt=1; max=4');
-    expect(headers['x-kiro-attempt']).toBeUndefined();
+    expect(headers['x-amzn-kiro-attempt']).toBeUndefined();
   });
 
   it('token-manager 不再手写重试头字面量（格式只有一个 owner）', () => {

@@ -102,7 +102,7 @@ describe('conversation identity', () => {
       session: { key: 'thread-a\nthread:child', rootKey: 'thread-a' },
     });
     expect(parent.rootConversationId).toBe(parent.conversationId);
-    expect(parent.agentMode).toBe('vibe');
+    expect(parent.agentMode).toBe('default-v2');
     expect(child.conversationId).not.toBe(parent.conversationId);
     expect(child.rootConversationId).toBe(parent.conversationId);
     expect(child.agentMode).toBe('general-task-execution');
@@ -301,7 +301,7 @@ describe('Messages route: session headers for clients without metadata.user_id',
       await send({ 'x-session-id': 'client-thread-2', 'x-claude-code-agent-id': 'agent-7' });
       const [main, sub] = seen;
       expect(main?.rootConversationId).toBe(main?.conversationId);
-      expect(main?.agentMode).toBe('vibe');
+      expect(main?.agentMode).toBe('default-v2');
       expect(sub?.conversationId).not.toBe(main?.conversationId);
       expect(sub?.rootConversationId).toBe(main?.conversationId);
       expect(sub?.agentMode).toBe('general-task-execution');

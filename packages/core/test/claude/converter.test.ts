@@ -334,7 +334,7 @@ describe('convertRequest - kiro-cli V3 (KAS) body shape', () => {
     }
     expect(cs.agentTaskType).toBe('vibe');
     expect(cs.chatTriggerType).toBe('MANUAL');
-    expect(body.agentMode).toBe('vibe');
+    expect(body.agentMode).toBe('default-v2');
     const text = JSON.stringify(body);
     expect(text).not.toContain('envState');
     expect(text).not.toContain('messageId');

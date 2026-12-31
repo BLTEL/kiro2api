@@ -17,7 +17,7 @@ export interface AdditionalModelRequestFields {
 export interface KiroRequest {
   conversationState: ConversationState;
   profileArn?: string;
-  /** KAS 顶层字段:主会话 `vibe`,subagent 会话为子 agent 的模式 */
+  /** KAS 顶层字段:主会话取自 profile(`default-v2`;2.x 是 `vibe`),subagent 会话为子 agent 的模式 */
   agentMode?: string;
   additionalModelRequestFields?: AdditionalModelRequestFields;
 }

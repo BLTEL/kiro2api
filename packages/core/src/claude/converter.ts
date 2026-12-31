@@ -656,7 +656,7 @@ interface ConversationIdentity {
  *   - `conversationId`:一个会话一个,顶层会话形如 `sess_<uuid>`(`--resume` 也不变),subagent 是裸 UUID。
  *   - `rootConversationId`:主会话等于自己;subagent 会话指向父会话。
  *   - `agentContinuationId`:一个用户轮次一个(`deriveAgentContinuationId`),subagent 也有自己的。
- *   - 顶层 `agentMode`:主会话 `vibe`,subagent 为子 agent 的模式(`kas.body.subagentAgentMode`)。
+ *   - 顶层 `agentMode`:主会话取自 profile(`default-v2`;2.x 是 `vibe`),subagent 为子 agent 的模式(`kas.body.subagentAgentMode`)。
  * 不知道会话时 id 每请求随机(无从得知两个请求是否属于同一段对话)。
  * 会话键在派生之前按客户端 Key 分域,见 `scopeSessionKeys`。
  */

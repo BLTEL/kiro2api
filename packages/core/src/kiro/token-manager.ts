@@ -286,7 +286,7 @@ export async function getUsageLimits(
     Authorization: `Bearer ${token}`,
   };
   // 单次调用(不重试),但格式仍走 `applyRetryHeaders`:手写 `attempt=1; max=1` 字面量会让
-  // 同一份 wire 语法散在两处、改一处就漂移。⚠ 本端点没有 `x-kiro-attempt` 的抓包证据,
+  // 同一份 wire 语法散在两处、改一处就漂移。⚠ 本端点没有 `x-amzn-kiro-attempt` 的抓包证据,
   // 故不发:补一个没抓到过的头等于凭空改画像。
   // 该路径**故意**不走 RetryExecutor:它抛 ProviderError,而 `/kiro/usage` 与
   // plugin capability 都按 KiroHttpError 分流(见 routes/kiro.ts translateUsageError),
@@ -365,7 +365,7 @@ export async function listAvailableModels(
     host,
     Authorization: `Bearer ${token}`,
   };
-  // 本端点没有 `x-kiro-attempt` 的抓包证据,故不发(同 GetUsageLimits)。
+  // 本端点没有 `x-amzn-kiro-attempt` 的抓包证据,故不发(同 GetUsageLimits)。
   applyRetryHeaders(headers, uuidv4(), 1, { kiroAttemptHeader: false });
   const body = {
     origin: profile.kas.body.origin,

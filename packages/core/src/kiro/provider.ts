@@ -181,9 +181,9 @@ const SUPPRESS_AXIOS_DEFAULTS = { accept: false, 'accept-encoding': false } as c
 /**
  * KAS 请求头:主 API(`GenerateAssistantResponse`)用 `staticHeaders`;MCP(`InvokeMCP`)用
  * `mcpStaticHeaders`——KAS 不给 MCP 发 attribution 头,也不发 `x-amzn-kiro-profile-arn`
- * (profileArn 在 body 里),重试头里不带 `x-kiro-attempt`(见 `buildMcpRequest` 的 `kiroAttemptHeader`)。
+ * (profileArn 在 body 里),重试头里不带 `x-amzn-kiro-attempt`(见 `buildMcpRequest` 的 `kiroAttemptHeader`)。
  *
- * ⚠ 重试三件套(`amz-sdk-invocation-id` / `amz-sdk-request` / `x-kiro-attempt`)
+ * ⚠ 重试三件套(`amz-sdk-invocation-id` / `amz-sdk-request` / `x-amzn-kiro-attempt`)
  * **不在这里**——它们由 `RetryExecutor` 统一注入,因为只有它知道当前是第几次
  * attempt。见 `applyRetryHeaders`。
  */
