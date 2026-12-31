@@ -13,6 +13,7 @@ import { deriveConversationId } from '../../src/kiro/model/requests/conversation
 import type { KiroProvider } from '../../src/kiro/provider.js';
 import { HookBus } from '../../src/plugin-host/index.js';
 import { registerClaudeRoutes } from '../../src/routes/claude.js';
+import { type RequestContext, requestContextStorage } from '../../src/shared/request-context.js';
 import { buildAssistantResponseFrame, completedFrames } from '../helpers/event-stream.js';
 
 const SESSION_UUID = '0199a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b';
@@ -168,6 +169,10 @@ describe('Messages route: x-claude-code-agent-id reaches the identity mapping', 
           } as unknown as KiroProvider,
           extractThinking: true,
           identityOverride: false,
+          rejectUnsupportedDocuments: false,
+          toolDescriptionMaxLen: 32_768,
+          abortUpstreamOnDisconnect: false,
+          toolCallTextRescue: false,
           emptyStreamRetries: 0,
           hookBus: new HookBus(),
         }),
@@ -199,5 +204,122 @@ describe('Messages route: x-claude-code-agent-id reaches the identity mapping', 
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('Messages route: session headers for clients without metadata.user_id', () => {
+  interface Seen {
+    conversationId: string;
+    rootConversationId?: string;
+    agentMode?: string;
+    hasSession?: boolean;
+  }
+
+  async function withApp(
+    fn: (
+      send: (headers: Record<string, string>, userId?: string) => Promise<void>,
+      seen: Seen[],
+    ) => Promise<void>,
+  ): Promise<void> {
+    const seen: Seen[] = [];
+    const contexts: RequestContext[] = [];
+    const app = Fastify({ logger: false });
+    app.addHook('onRequest', (_request, _reply, done) => {
+      const ctx: RequestContext = { reqId: 'hdr', startTime: Date.now() };
+      contexts.push(ctx);
+      requestContextStorage.run(ctx, done);
+    });
+    await app.register(
+      (instance) =>
+        registerClaudeRoutes(instance, {
+          apiKey: 'test-key',
+          kiroProvider: {
+            callApi: async (body: string) => {
+              const parsed = JSON.parse(body);
+              const state = parsed.conversationState as Seen;
+              seen.push({
+                conversationId: state.conversationId,
+                rootConversationId: state.rootConversationId,
+                agentMode: parsed.agentMode,
+              });
+              return {
+                data: Buffer.concat(completedFrames(buildAssistantResponseFrame('ok'))),
+              } as AxiosResponse;
+            },
+          } as unknown as KiroProvider,
+          extractThinking: true,
+          identityOverride: false,
+          rejectUnsupportedDocuments: false,
+          toolDescriptionMaxLen: 32_768,
+          abortUpstreamOnDisconnect: false,
+          toolCallTextRescue: false,
+          emptyStreamRetries: 0,
+          hookBus: new HookBus(),
+        }),
+      { prefix: '/claude/v1' },
+    );
+    const send = async (headers: Record<string, string>, userId?: string) => {
+      await app.inject({
+        method: 'POST',
+        url: '/claude/v1/messages',
+        headers: { 'x-api-key': 'test-key', ...headers },
+        payload: {
+          model: 'claude-opus-5',
+          max_tokens: 64,
+          ...(userId ? { metadata: { user_id: userId } } : {}),
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+      });
+      const last = seen.at(-1);
+      if (last) last.hasSession = contexts.at(-1)?.hasSession;
+    };
+    try {
+      await fn(send, seen);
+    } finally {
+      await app.close();
+    }
+  }
+
+  it('x-session-id gives two requests the same conversationId; metadata.user_id wins over it', async () => {
+    await withApp(async (send, seen) => {
+      await send({ 'x-session-id': 'client-thread-1' });
+      await send({ 'x-session-id': 'client-thread-1' });
+      await send({ 'x-session-id': 'client-thread-1' }, `user_x_account__session_${SESSION_UUID}`);
+      await send({});
+      const [a, b, withMetadata, none] = seen;
+      expect(a?.conversationId).toBe(deriveConversationId('client-thread-1'));
+      expect(b?.conversationId).toBe(a?.conversationId);
+      expect(withMetadata?.conversationId).toBe(deriveConversationId(SESSION_UUID));
+      expect(none?.conversationId).not.toBe(a?.conversationId);
+      expect(seen.map((s) => s.hasSession)).toEqual([true, true, true, false]);
+    });
+  });
+
+  it('a header session key with x-claude-code-agent-id maps to a subagent session like metadata', async () => {
+    await withApp(async (send, seen) => {
+      await send({ 'x-session-id': 'client-thread-2' });
+      await send({ 'x-session-id': 'client-thread-2', 'x-claude-code-agent-id': 'agent-7' });
+      const [main, sub] = seen;
+      expect(main?.rootConversationId).toBe(main?.conversationId);
+      expect(main?.agentMode).toBe('vibe');
+      expect(sub?.conversationId).not.toBe(main?.conversationId);
+      expect(sub?.rootConversationId).toBe(main?.conversationId);
+      expect(sub?.agentMode).toBe('general-task-execution');
+    });
+  });
+
+  it('also reads x-session-affinity and session_id; precedence affinity, then id, then session_id', async () => {
+    await withApp(async (send, seen) => {
+      await send({ 'x-session-affinity': 'affinity-1' });
+      await send({ session_id: 'underscore-1' });
+      await send({ 'x-session-affinity': 'affinity-2', 'x-session-id': 'id-2', session_id: 'u-2' });
+      await send({ 'x-session-id': 'id-3', session_id: 'u-3' });
+      expect(seen.map((s) => s.conversationId)).toEqual([
+        deriveConversationId('affinity-1'),
+        deriveConversationId('underscore-1'),
+        deriveConversationId('affinity-2'),
+        deriveConversationId('id-3'),
+      ]);
+    });
   });
 });

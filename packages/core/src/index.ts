@@ -387,12 +387,16 @@ async function main(): Promise<void> {
       const duration = Date.now() - ctx.startTime;
       // method/url 原本只在 Fastify 内置的 `incoming request` 里出现;内置日志
       // 已关闭(见上),故在这里补齐——否则请求路径在日志中不可见。
+      // pool_pick(号池为什么选这个号,取值见 `PoolPick`)只在号池模式下有,has_session 只在
+      // Claude 路由有;pino 丢弃 undefined,其它请求这一行不变。
       getLogger().info({
         msg: 'request completed',
         method: request.method,
         url: request.url,
         statusCode: reply.statusCode,
         duration_ms: duration,
+        pool_pick: ctx.poolPick,
+        has_session: ctx.hasSession,
       });
     }
     done();

@@ -10,6 +10,7 @@
 import type { Config } from '../model/config.js';
 import type { KiroCredentials } from './model/credentials.js';
 import type { UsageLimitsResponse } from './model/usage-limits.js';
+import type { PromptShape } from './prompt-cache.js';
 
 /** 一次 API 调用的上下文，绑定一对 credential + access token */
 export interface CallContext {
@@ -43,6 +44,11 @@ export interface AcquireOptions {
   stayOn?: string;
   /** Epoch ms after which the pool must stop waiting and answer 429. */
   deadline?: number;
+  /**
+   * Cache shape of the request's prompt (`promptShapeOf`). A conversation without an account
+   * yet goes to the account whose upstream cache holds the longest prefix of it.
+   */
+  promptShape?: PromptShape;
 }
 
 /**

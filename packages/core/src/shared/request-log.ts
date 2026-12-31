@@ -34,6 +34,23 @@ export interface RequestLogUsage {
   accounting?: 'exact' | 'local' | 'derived' | 'raw';
 }
 
+/**
+ * Why the pool put a request on its account (`AccountPool`):
+ * - `sticky`: the conversation's own account (also while it is on a throttle hold);
+ * - `spilled`: the own account already had `poolMaxInflight` in flight, this one request went to
+ *   a quieter account and the conversation keeps its account;
+ * - `moved`: the own account left rotation (disabled, cooling, excluded after a fault, model not
+ *   offered); the new account is chosen as for `content` / `new`. Chosen by load, the
+ *   conversation is bound to it; chosen by content, the old binding is dropped and none is made;
+ * - `root`: a new subagent conversation, started on its root conversation's account;
+ * - `content`: a conversation without an account yet, sent to the account whose upstream cache
+ *   holds the longest prefix of this prompt (beyond the tool list), among accounts with room and
+ *   no hold. The conversation is not bound to it: the next turn finds it again by content while
+ *   the cache lives, and is placed by load once the cache is cold;
+ * - `new`: a conversation without an account and no such cache hit: least loaded account.
+ */
+export type PoolPick = 'sticky' | 'spilled' | 'moved' | 'root' | 'content' | 'new';
+
 export interface RequestLogDraft {
   reqId: string;
   startedAt: number;
@@ -56,6 +73,10 @@ export interface RequestLogDraft {
   throttleRetries?: number;
   /** Total ms this request waited inside the gateway for throttle holds. */
   throttleWaitMs?: number;
+  /** Why the pool chose the serving account; unset without a pool. */
+  poolPick?: PoolPick;
+  /** Whether the client identified its conversation; set by the Claude route only. */
+  hasSession?: boolean;
   usage?: RequestLogUsage;
   errorType?: string;
   errorMessage?: string;
@@ -113,6 +134,19 @@ export function noteRequestError(type: string, message: string, detail?: string)
 export function noteRequestErrorDetail(detail: string): void {
   const draft = currentDraft();
   if (draft) draft.errorDetail ??= detail;
+}
+
+/**
+ * Routing facts of the request: kept on the request context for the access log line
+ * (`index.ts` onResponse) and on the admin request-log draft.
+ */
+export function noteRouting(fields: { poolPick?: PoolPick; hasSession?: boolean }): void {
+  const ctx = getRequestContext();
+  if (!ctx) return;
+  for (const target of ctx.requestLog ? [ctx, ctx.requestLog] : [ctx]) {
+    if (fields.poolPick !== undefined) target.poolPick = fields.poolPick;
+    if (fields.hasSession !== undefined) target.hasSession = fields.hasSession;
+  }
 }
 
 export function noteAccountAttempt(accountId: string): void {

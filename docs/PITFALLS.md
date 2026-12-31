@@ -116,7 +116,7 @@ GPT 的缓存折扣按 `conversationId` 给(Claude 按内容寻址、与 id 无�
 | 顶层 `agentMode` | 主会话 `vibe`;`invoke_sub_agent` 的子会话为子 agent 的模式(`general-task-execution`) |
 | subagent | 独立会话:自己的 id 与 acid + 上面的 root / agentMode;结果以父会话的 tool result 返回 |
 
-- 客户端会话键:Chat / Responses 读 `prompt_cache_key`,Messages 读 `metadata.user_id` 里的 session;都没有时每请求随机。轮次由消息结构推出(`userTurnKey`:不含 tool_result 的 user 连串算一轮,夹在 tool_result 里的 reminder 不算;键 = 序号 + 本轮输入文本,上下文压缩时不复用旧 id)。
+- 客户端会话键:Chat / Responses 读 `prompt_cache_key`,Messages 读 `metadata.user_id` 里的 session,没有时依次认请求头 `x-session-affinity`、`x-session-id`、`session_id`(`claude/handlers.ts` 的 `SESSION_HEADERS`;值当会话键,与 metadata 的 session 走同一条派生,带 `x-claude-code-agent-id` 时同样映射成 subagent 会话);都没有时每请求随机,号池靠内容选号留在缓存所在的号上(见「号池调度」)。轮次由消息结构推出(`userTurnKey`:不含 tool_result 的 user 连串算一轮,夹在 tool_result 里的 reminder 不算;键 = 序号 + 本轮输入文本,上下文压缩时不复用旧 id)。
 - Codex subagent:父子共用 `prompt_cache_key`,线程身份只在 `thread-id` 头里;与 key 不同的 `thread-id` 按 subagent 会话映射(`responsesSession`)。子线程首个请求冷启动是 KAS 形态的必然,别为省它让父子共用 id。
 - Claude Code subagent:与主线程共用 session,只多带 `x-claude-code-agent-id`;会话键 = session + agent-id,root 指主线程。客户端原始 session id 不上送。
 - Codex 的 `<subagent_notification>` 不开新轮次:它紧跟 `wait` 的工具输出以 user 消息出现,kiro-cli 里同一时刻是 tool result、acid 不变,所以 Responses 适配层把它并进前一条工具结果(只认「整条都是通知 + 前一条是工具输出」);这条约定不进 Messages / Chat 共用的轮次规则。守卫 `test/openai/responses/subagent-notification.test.ts`。
@@ -197,7 +197,11 @@ plugin-derived 据此反演(`gptCacheDerivedBreakdown`):按隐藏推理 = 0 解�
 - **限速**(429 rate / 容量不足 / 5xx overloaded):给该号(容量不足只给该号的该模型)挂一个退避 hold,请求在网关里**原号**等它结束再发;Retry-After 优先,否则 2 → 4 → 8 → 15 s(`KIRO2CLAUDE_POOL_BACKOFF_MAX_S`)±25% 抖动,成功一次清零。hold 期间到达的旧请求的 429 不再加码。超出 `KIRO2CLAUDE_POOL_THROTTLE_WAIT_MS` 才回 429 + Retry-After。
 - **账号故障**(额度用完 6 h / 凭据被拒 10 min / 刷新失败 5 min):踢出轮转,请求换号,会话改绑到新号。
 - 会话键 = 自己的 `conversationId`:subagent 各自固定一个号,第一次优先落在主会话的号上(该号在途 < `KIRO2CLAUDE_POOL_MAX_INFLIGHT`、且没在退避),之后不再变。客户端没区分 subagent(同一会话 id 并发)时,主号满了这一次请求溢出到更空的号,会话不改绑。
-- 新会话优先选没在退避、在途最少的号。
+- 新会话先按内容选号:哪个号的上游缓存(`kiro/prompt-cache.ts` 的本地模型)存着这次 prompt 最长的前缀,就去哪个号,前提是它在途 < `KIRO2CLAUDE_POOL_MAX_INFLIGHT`、且没在退避;满了或在退避就让给别的号,不排队等它。没带会话标识的客户端每轮拿到随机 conversationId,对号池来说每轮都是新会话,靠这一条才留在缓存所在的号上(换号必定整段不命中,见「上游 prompt 缓存与本地记账」)。
+- 按内容选中的号不写会话绑定。带会话标识、只是开场消息相同的会话(自动化任务的固定开场 prompt)否则会全绑到一个号上,这个号一退避整批都在原号等,别的号空着;`KIRO2CLAUDE_POOL_MAX_INFLIGHT` 只管同一时刻的在途数,管不了绑了多少会话。缓存还在时下一轮按内容还会选回它,超过 5 分钟缓存已冷,按负载重选也不亏。原号出了轮转、新号是按内容选的,同样不绑,旧绑定删掉。代价:主会话一直靠内容选号、没有绑定时,它新开的 subagent 找不到主会话的号,改按内容或负载选号(上面「第一次优先落在主会话的号上」对这种会话不成立);subagent 的前缀和主会话本来就不同,缓存上不亏。
+- 只命中工具列表不算:同一个客户端的所有会话共用工具列表,算上它会把所有新会话都堆到同一个号上(11-01 事故的形态);会话第一轮新增内容占大头,按 opus-5.5 的实测(新增超过 prompt 约 30% 就按未缓存价收)本来就是未缓存价,工具段命中也省不了钱。GPT 不按内容选号:它的缓存按 conversationId 命中,随机 id 下查不到,带会话标识时会话自己已经粘住了号。
+- 都没命中,再选没在退避、在途最少的号。
+- 选号原因记在请求日志 `pool_pick` 列和每请求那一行日志的 `pool_pick` 字段(取值与含义见 `shared/request-log.ts` 的 `PoolPick`):`sticky` 会话自己的号、`spilled` 原号满了这一次溢出、`moved` 原号出了轮转改绑、`root` 新 subagent 落在主会话的号、`content` 按缓存前缀、`new` 按负载。同一请求在同一个号上重试(限速重试、空流重试)不改原因。`has_session` 记客户端有没有标出会话(只在 Claude 路由记)。
 
 `accounts_tried` 只在试过 ≥ 2 个号时才写,单号请求为空是设计如此。现在它只会出现在账号故障时;限速重试记在 `throttle_retries` / `throttle_wait_ms`。
 
@@ -290,7 +294,7 @@ KAS 形态:assistant 侧 `{content, toolUses:[{toolUseId,name,input}], reasoning
 
 上游的 usage 里没有缓存字段,只报 contextUsage 百分比和 credits。2026-11-03/04 在 claude-opus-5.5 上用探针实测(请求直发 `/claude/v1/messages`,读 credits 与 request log):
 
-- **缓存归账号、按内容匹配**。同一账号换一个随机 conversationId 发同样的前缀照样命中;换账号必定不命中。GPT 不同,只在同一 conversationId 里命中(见「GPT credit 锚定与缓存反演」)。
+- **缓存归账号、按内容匹配**。同一账号换一个随机 conversationId 发同样的前缀照样命中;换账号必定不命中。GPT 不同,只在同一 conversationId 里命中(见「GPT credit 锚定与缓存反演」)。所以号池给新会话选号时先看哪个号存着它的前缀(见「号池调度」)。
 - **命中的是消息边界上的最长前缀**。`[u1]` 之后发 `[u1, a1, u2]` 能读到 `u1` 那一段;工具定义那一段有时单独命中;Kiro 自己的约 1900 token 基础提示看起来常驻。也见过说不清的个例:一次中途分叉没命中、一次整段命中,本地模型不追这些。
 - **寿命约 5 分钟,读一次续一次**。间隔超过 5 分钟的每一次都是整段未命中。网关不发保活请求(用户决定:为了缓存定时打上游不值得)。
 - **opus-5.5 的单价**(credits/token,三组探针反解一致):未命中 = 写入 ≈ 1.227e-5,命中 ≈ 3.333e-6(约 0.27×),输出 ≈ 2.215e-4。plugin-derived 里 opus-5.5 的输出系数比这高 1.72×。

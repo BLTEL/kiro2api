@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import type { RequestLogDraft } from '../shared/request-log.js';
+import type { PoolPick, RequestLogDraft } from '../shared/request-log.js';
 
 export interface RequestLogEntry {
   id: number;
@@ -42,6 +42,10 @@ export interface RequestLogEntry {
   throttleWaitMs?: number;
   /** Source of the input / cache split, see `RequestLogUsage.accounting`; unset on rows before it was recorded. */
   accounting?: 'exact' | 'local' | 'derived' | 'raw';
+  /** Why the pool chose the serving account (`PoolPick`); unset on rows before it was recorded. */
+  poolPick?: PoolPick;
+  /** Whether the client identified its conversation; unset on rows before it was recorded and off the Claude route. */
+  hasSession?: boolean;
   errorType?: string;
   errorMessage?: string;
   errorDetail?: string;
@@ -143,7 +147,9 @@ CREATE TABLE IF NOT EXISTS requests (
   user_agent TEXT,
   throttle_retries INTEGER NOT NULL DEFAULT 0,
   throttle_wait_ms INTEGER NOT NULL DEFAULT 0,
-  accounting TEXT
+  accounting TEXT,
+  pool_pick TEXT,
+  has_session INTEGER
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
 CREATE INDEX IF NOT EXISTS requests_account_ts ON requests (account_id, ts);
@@ -162,6 +168,8 @@ const ADDED_COLUMNS: [string, string][] = [
   ['throttle_retries', 'INTEGER NOT NULL DEFAULT 0'],
   ['throttle_wait_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['accounting', 'TEXT'],
+  ['pool_pick', 'TEXT'],
+  ['has_session', 'INTEGER'],
 ];
 
 const FAILED_SQL = '(status >= 400 OR error_type IS NOT NULL)';
@@ -198,6 +206,23 @@ function tokenSums(r: Row) {
 
 function accountingOf(v: unknown): RequestLogEntry['accounting'] {
   return v === 'exact' || v === 'local' || v === 'derived' || v === 'raw' ? v : undefined;
+}
+
+const POOL_PICKS: ReadonlySet<string> = new Set<PoolPick>([
+  'sticky',
+  'spilled',
+  'moved',
+  'root',
+  'content',
+  'new',
+]);
+
+function poolPickOf(v: unknown): PoolPick | undefined {
+  return typeof v === 'string' && POOL_PICKS.has(v) ? (v as PoolPick) : undefined;
+}
+
+function flag(v: unknown): boolean | undefined {
+  return v === 1 ? true : v === 0 ? false : undefined;
 }
 
 type Row = Record<string, unknown>;
@@ -252,6 +277,8 @@ function fromRow(r: Row): RequestLogEntry {
     throttleRetries: Number(r.throttle_retries ?? 0),
     throttleWaitMs: Number(r.throttle_wait_ms ?? 0),
     accounting: accountingOf(r.accounting),
+    poolPick: poolPickOf(r.pool_pick),
+    hasSession: flag(r.has_session),
     errorType: str(r.error_type),
     errorMessage: str(r.error_message),
     errorDetail: str(r.error_detail),
@@ -324,13 +351,15 @@ export class RequestLogStore {
         accounts_tried, status, duration_ms, ttft_ms, input_tokens, output_tokens,
         cache_read_tokens, cache_write_tokens, context_tokens, credits, metering_lost,
         stop_reason, tool_names, empty_attempts, error_type, error_message, error_detail,
-        client_disconnected, client_ip, user_agent, throttle_retries, throttle_wait_ms, accounting
+        client_disconnected, client_ip, user_agent, throttle_retries, throttle_wait_ms, accounting,
+        pool_pick, has_session
       ) VALUES (
         @ts, @reqId, @method, @path, @model, @stream, @thinking, @effort, @accountId, @accountName,
         @accountsTried, @status, @durationMs, @ttftMs, @inputTokens, @outputTokens,
         @cacheReadTokens, @cacheWriteTokens, @contextTokens, @credits, @meteringLost,
         @stopReason, @toolNames, @emptyAttempts, @errorType, @errorMessage, @errorDetail,
-        @clientDisconnected, @clientIp, @userAgent, @throttleRetries, @throttleWaitMs, @accounting
+        @clientDisconnected, @clientIp, @userAgent, @throttleRetries, @throttleWaitMs, @accounting,
+        @poolPick, @hasSession
       )`);
   }
 
@@ -369,6 +398,8 @@ export class RequestLogStore {
       throttleRetries: e.throttleRetries ?? 0,
       throttleWaitMs: e.throttleWaitMs ?? 0,
       accounting: e.accounting ?? null,
+      poolPick: e.poolPick ?? null,
+      hasSession: e.hasSession === undefined ? null : e.hasSession ? 1 : 0,
     });
   }
 
@@ -557,6 +588,8 @@ export function entryFromDraft(
     throttleRetries: d.throttleRetries ?? 0,
     throttleWaitMs: d.throttleWaitMs ?? 0,
     accounting: d.usage?.accounting,
+    poolPick: d.poolPick,
+    hasSession: d.hasSession,
     errorType: d.errorType,
     errorMessage: d.errorMessage,
     errorDetail: d.errorDetail?.slice(0, 1000),
