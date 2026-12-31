@@ -10,6 +10,8 @@ import {
   normalizeLabel,
   normalizeRejection,
   REQUEST_AUDIT_HOOK_ERROR_LABEL,
+  REQUEST_AUDIT_TIMEOUT_LABEL,
+  REQUEST_AUDIT_TIMEOUT_MS,
   type RequestAuditOutcome,
   type RequestAuditRunner,
 } from '../shared/request-audit.js';
@@ -23,6 +25,26 @@ interface RegisteredHook {
 interface RegisteredAuditHook {
   pluginName: string;
   handler: RequestAuditHook;
+}
+
+const TIMED_OUT = Symbol('request-audit-timeout');
+
+/** `promise`, or `TIMED_OUT` once `ms` passed first; the timer never outlives the race. */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface HookBusOptions {
+  /** Per-handler request-audit timeout; tests only, production keeps `REQUEST_AUDIT_TIMEOUT_MS`. */
+  requestAuditTimeoutMs?: number;
 }
 
 function isDecision(value: unknown): value is RequestAuditDecision {
@@ -41,6 +63,11 @@ function isDecision(value: unknown): value is RequestAuditDecision {
 export class HookBus implements RequestAuditRunner {
   readonly #usageFinish: RegisteredHook[] = [];
   readonly #requestAudit: RegisteredAuditHook[] = [];
+  readonly #requestAuditTimeoutMs: number;
+
+  constructor(options: HookBusOptions = {}) {
+    this.#requestAuditTimeoutMs = options.requestAuditTimeoutMs ?? REQUEST_AUDIT_TIMEOUT_MS;
+  }
 
   /** The `registerHook` a plugin gets in its context: every hook lands under its name. */
   registrarFor(pluginName: string): HookRegistrar {
@@ -64,9 +91,10 @@ export class HookBus implements RequestAuditRunner {
    * Host-facing: run the request-audit handlers in registration order, before a model
    * request goes upstream. Undefined without any handler, and then `buildEvent` is not
    * called, so an unaudited gateway pays nothing. The first reject wins and the
-   * remaining handlers are skipped. A handler that throws or returns no decision is
-   * logged at warn and counts as allow (same as onUsageFinish: one plugin's failure
-   * must not take requests down). Statuses, messages and labels are cleaned up by
+   * remaining handlers are skipped. A handler that throws, returns no decision, or has
+   * not answered within `REQUEST_AUDIT_TIMEOUT_MS` is logged at warn and counts as allow
+   * (same as onUsageFinish: one plugin's failure must not take requests down; a late
+   * answer is ignored). Statuses, messages and labels are cleaned up by
    * `normalizeRejection` / `normalizeLabel`.
    */
   async runRequestAudit(
@@ -78,7 +106,20 @@ export class HookBus implements RequestAuditRunner {
     for (const { pluginName, handler } of this.#requestAudit) {
       let decision: RequestAuditDecision;
       try {
-        const result: unknown = await handler(event);
+        // Promise.resolve().then: a synchronous throw lands in the same catch as a rejection.
+        const result: unknown = await withTimeout(
+          Promise.resolve().then(() => handler(event)),
+          this.#requestAuditTimeoutMs,
+        );
+        if (result === TIMED_OUT) {
+          getLogger().warn({
+            msg: 'request-audit hook timed out — allowing the request',
+            plugin: pluginName,
+            timeout_ms: this.#requestAuditTimeoutMs,
+          });
+          allowLabels.push(REQUEST_AUDIT_TIMEOUT_LABEL);
+          continue;
+        }
         if (!isDecision(result)) throw new TypeError('handler returned no audit decision');
         decision = result;
       } catch (err) {

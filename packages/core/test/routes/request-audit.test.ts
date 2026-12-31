@@ -71,9 +71,12 @@ interface Harness {
 
 let harness: Harness | undefined;
 
-async function build(audit?: RequestAuditHook): Promise<Harness> {
+async function build(
+  audit?: RequestAuditHook,
+  opts: { requestAuditTimeoutMs?: number } = {},
+): Promise<Harness> {
   const provider = makeProvider();
-  const hookBus = new HookBus();
+  const hookBus = new HookBus(opts);
   const usageFinish = vi.fn();
   hookBus.registerUsageFinish('usage-spy', usageFinish);
   if (audit) hookBus.registerRequestAudit(PLUGIN, audit);
@@ -414,6 +417,35 @@ describe('request audit: what the handler sees', () => {
       ],
     });
     expect(items.lastUserTextBlocks).toEqual(['last']);
+  });
+});
+
+describe('request audit: a handler that never answers', () => {
+  it('times out and the request goes upstream as if allowed, with one warn line', async () => {
+    vi.spyOn(logger, 'child').mockReturnValue(logger as never);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const h = await build(() => new Promise<RequestAuditDecision>(() => {}), {
+      requestAuditTimeoutMs: 20,
+    });
+    for (const stream of [false, true]) {
+      const res = await post(
+        h,
+        '/claude/v1/messages',
+        ENDPOINTS[0]!.body(stream),
+        `tmo0000${stream ? 2 : 1}`,
+      );
+      expect(res.statusCode).toBe(200);
+    }
+    expect(h.provider.callApi).toHaveBeenCalledTimes(1);
+    expect(h.provider.callApiStream).toHaveBeenCalledTimes(1);
+    expect(h.auditOnResponse.get('tmo00001')).toBe('allow:hook_timeout');
+    const timeoutLines = warn.mock.calls
+      .map((c) => c[0] as Record<string, unknown>)
+      .filter((o) => o.plugin === PLUGIN);
+    expect(timeoutLines).toEqual([
+      expect.objectContaining({ timeout_ms: 20 }),
+      expect.objectContaining({ timeout_ms: 20 }),
+    ]);
   });
 });
 

@@ -96,13 +96,15 @@ export interface HookRegistrar {
    *
    * Handlers run one after another in registration order (the loader's
    * dependsOn order). The first `reject` wins and later handlers are not
-   * called. A handler that throws, or resolves to something other than a
-   * decision, is logged at warn and counts as `allow`. A rejected request gets
+   * called. A handler that throws, resolves to something other than a
+   * decision, or has not answered within 10 seconds is logged at warn and
+   * counts as `allow` (a late answer is ignored). A rejected request gets
    * an error body in its endpoint's protocol carrying `message`; upstream is
    * not called and onUsageFinish does not fire for it.
    *
    * The host awaits the handler on the request path, so its latency adds to
-   * every request. Optional so plugins can feature-detect it on a 1.0 host
+   * every request; a handler calling a slow service should set its own,
+   * shorter timeout. Optional so plugins can feature-detect it on a 1.0 host
    * (`ctx.registerHook.onRequestAudit?.(...)`).
    */
   onRequestAudit?(handler: RequestAuditHook): void;

@@ -137,6 +137,7 @@ host 的执行规则:
 
 - 按注册顺序逐个 `await`,第一个 `reject` 生效,后面的 handler 不再调用。
 - handler 抛错,或者返回的不是 `allow` / `reject` 决定:打一行 warn,按放行处理,接着调下一个。
+- 单个 handler 10 秒内没给出决定:按放行处理,打一行 warn,接着调下一个;之后再返回的决定不再理会。超时是固定值,不能配置。
 - 没有插件注册时,host 不构造事件,请求路径没有额外开销。
 - `status` 不在 400–499,或者是 408 / 409 / 429(SDK 会自动重试的状态码),一律改成 400。
 - `message` 原样作为错误文案发给客户端,空的换成中性默认文案。文案要中性:不写类别、命中的关键词、哈希或服务名。
@@ -144,9 +145,9 @@ host 的执行规则:
 
 被拒的请求按端点协议回错误体:Messages 是 `{"error":{"type":"invalid_request_error","message":…}}`,两个 OpenAI 端点是 `{"error":{"message":…,"type":"invalid_request_error","param":null,"code":null}}`。流式请求被拒时还没开始写 SSE,所以回的是同样的 JSON 错误体和状态码。被拒的请求不发上游,也不触发 `onUsageFinish`。
 
-host 记录结论:每请求那一行 `request completed` 日志多一个 `audit` 字段,admin 请求日志多一列 `audit`,取值是 `reject:<label>`,或 `allow`、`allow:<label>[,<label>…]`(放行的 label 按调用顺序,失败的 handler 记 `hook_error`);没有插件注册时这个字段不出现。拒绝时另打一行 warn(`request rejected by audit hook`,带插件名、label、状态码),请求日志的错误详情记 `audit_rejected`。host 不记用户原文,插件自己的日志也不要记。
+host 记录结论:每请求那一行 `request completed` 日志多一个 `audit` 字段,admin 请求日志多一列 `audit`,取值是 `reject:<label>`,或 `allow`、`allow:<label>[,<label>…]`(放行的 label 按调用顺序,失败的 handler 记 `hook_error`,超时的记 `hook_timeout`);没有插件注册时这个字段不出现。拒绝时另打一行 warn(`request rejected by audit hook`,带插件名、label、状态码),请求日志的错误详情记 `audit_rejected`。host 不记用户原文,插件自己的日志也不要记。
 
-handler 在请求路径上被 `await`,它的耗时直接加到每个请求上;要调外部服务的插件自己控制超时。
+handler 在请求路径上被 `await`,它的耗时直接加到每个请求上;要调外部服务的插件自己设一个比 10 秒短的超时。
 
 **为什么不用 `ctx.app.addHook('preHandler')`**:插件注册时模型路由已经建好,但 Fastify 的 `addHook` 会同步到已有的子作用域,所以根实例上的 preHandler 其实能跑到模型路由(`packages/core/test/routes/request-audit.test.ts` 钉住了这一点)。问题在于它拿到的是各协议的原始请求体,还没校验、没转换,会跑在 health、admin、`/kiro` 等所有路由上,也没有协议对应的错误体和请求日志记录。`onRequestAudit` 把这些交给 host。
 

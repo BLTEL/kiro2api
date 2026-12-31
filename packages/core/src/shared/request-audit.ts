@@ -30,6 +30,17 @@ export const REQUEST_AUDIT_DEFAULT_MESSAGE = 'This request cannot be processed.'
 /** Label recorded for a handler that threw or returned no decision (it counts as allow). */
 export const REQUEST_AUDIT_HOOK_ERROR_LABEL = 'hook_error';
 
+/**
+ * Longest the host waits for one audit handler. A handler that has not answered by then
+ * counts as allow (label `hook_timeout`, one warn line), so a hung plugin cannot hold
+ * requests open forever. A constant on purpose: a plugin that calls a slow service sets
+ * its own, shorter timeout.
+ */
+export const REQUEST_AUDIT_TIMEOUT_MS = 10_000;
+
+/** Label recorded for a handler that did not answer within the timeout (it counts as allow). */
+export const REQUEST_AUDIT_TIMEOUT_LABEL = 'hook_timeout';
+
 const MAX_LABEL_LENGTH = 64;
 const MAX_AUDIT_VALUE_LENGTH = 200;
 
@@ -47,7 +58,7 @@ export interface RequestAuditRejection {
 }
 
 export interface RequestAuditOutcome {
-  /** Labels of the allowing handlers, in call order; `hook_error` for a handler that failed. */
+  /** Labels of the allowing handlers, in call order; `hook_error` / `hook_timeout` for a handler that failed. */
   readonly allowLabels: readonly string[];
   readonly rejection?: RequestAuditRejection;
 }

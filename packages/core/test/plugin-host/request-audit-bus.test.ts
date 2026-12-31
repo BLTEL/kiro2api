@@ -7,7 +7,11 @@ import type { RequestAuditDecision, RequestAuditEvent } from '@kiro2claude/plugi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HookBus } from '../../src/plugin-host/index.js';
 import { logger } from '../../src/shared/logger.js';
-import { auditLogValue, REQUEST_AUDIT_DEFAULT_MESSAGE } from '../../src/shared/request-audit.js';
+import {
+  auditLogValue,
+  REQUEST_AUDIT_DEFAULT_MESSAGE,
+  REQUEST_AUDIT_TIMEOUT_MS,
+} from '../../src/shared/request-audit.js';
 
 const EVENT: RequestAuditEvent = {
   endpoint: 'messages',
@@ -27,6 +31,7 @@ const reject = (status: number, label = 'blocked'): RequestAuditDecision => ({
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -158,6 +163,43 @@ describe('HookBus.runRequestAudit', () => {
     expect(outcome).toEqual({ allowLabels: ['hook_error', 'hook_error', 'hook_error'] });
     expect(outcome?.rejection).toBeUndefined();
     expect(warn).toHaveBeenCalledTimes(3);
+  });
+
+  it('a handler that never settles times out after 10 s and counts as allow, with one warn line', async () => {
+    expect(REQUEST_AUDIT_TIMEOUT_MS).toBe(10_000);
+    vi.useFakeTimers();
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const bus = new HookBus();
+    bus.registerRequestAudit('stuck', () => new Promise<RequestAuditDecision>(() => {}));
+    const next = vi.fn((): RequestAuditDecision => ({ action: 'allow', label: 'clean' }));
+    bus.registerRequestAudit('next', next);
+
+    let settled = false;
+    const run = bus
+      .runRequestAudit(() => EVENT)
+      .then((o) => {
+        settled = true;
+        return o;
+      });
+    await vi.advanceTimersByTimeAsync(REQUEST_AUDIT_TIMEOUT_MS - 1);
+    expect(settled).toBe(false);
+    expect(next).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    const outcome = await run;
+
+    expect(outcome).toEqual({ allowLabels: ['hook_timeout', 'clean'] });
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toMatchObject({ plugin: 'stuck', timeout_ms: 10_000 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a handler that answers in time leaves no timer behind', async () => {
+    vi.useFakeTimers();
+    const bus = new HookBus();
+    bus.registerRequestAudit('quick', async () => ({ action: 'allow' }));
+    await bus.runRequestAudit(() => EVENT);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('a reject without a usable message gets the neutral default; labels are cut to 64 characters', async () => {
