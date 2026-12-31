@@ -77,6 +77,8 @@ export interface RequestLogDraft {
   poolPick?: PoolPick;
   /** Whether the client identified its conversation; set by the Claude route only. */
   hasSession?: boolean;
+  /** Client key of the request (`ctx.clientKey`); unset for the system key. */
+  clientKeyId?: string;
   usage?: RequestLogUsage;
   errorType?: string;
   errorMessage?: string;
@@ -124,9 +126,14 @@ export function noteRequestLog(patch: RequestLogPatch): void {
   if (draft) Object.assign(draft, patch);
 }
 
-/** Error info is first-writer-wins: the specific cause beats the generic envelope seen later. */
+/**
+ * Error info is first-writer-wins: the specific cause beats the generic envelope seen later.
+ * Also marks the request context as errored (`ctx.errored`), with or without a draft.
+ */
 export function noteRequestError(type: string, message: string, detail?: string): void {
-  const draft = currentDraft();
+  const ctx = getRequestContext();
+  if (ctx) ctx.errored = true;
+  const draft = ctx?.requestLog;
   if (!draft || draft.errorType !== undefined) return;
   draft.errorType = type;
   draft.errorMessage = message;
@@ -224,6 +231,7 @@ export function withRequestLog(
       userAgent: typeof userAgent === 'string' ? userAgent : undefined,
       model: typeof body.model === 'string' ? body.model : undefined,
       stream: body.stream === true,
+      clientKeyId: ctx.clientKey?.id,
       accountIds: [],
       handlerDone: false,
     };

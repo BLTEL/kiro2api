@@ -213,6 +213,9 @@ export const envSchema = z.object({
   // Request log behind /admin: SQLite file (default requests.db next to the accounts file)
   // and retention in days (0 = off).
   KIRO2CLAUDE_REQUEST_LOG_FILE: optionalString(),
+  // Client keys besides KIRO2CLAUDE_API_KEY (pool mode with an admin key only): JSON file,
+  // default client-keys.json next to the accounts file.
+  KIRO2CLAUDE_CLIENT_KEYS_FILE: optionalString(),
   KIRO2CLAUDE_REQUEST_LOG_DAYS: intField('KIRO2CLAUDE_REQUEST_LOG_DAYS', 30, { min: 0, max: 3650 }),
   // 号池调度(见 pool/account-pool.ts 头注释):限速等、不换号;只有额度 / 凭据问题才换号。
   // 单账号在途上限:只影响新会话 / 新 subagent 的落点;0 = 不限。
@@ -325,6 +328,7 @@ export function envToConfig(env: ParsedEnv): Config {
     adminKey: env.KIRO2CLAUDE_ADMIN_KEY,
     accountsFile: env.KIRO2CLAUDE_ACCOUNTS_FILE,
     requestLogFile: env.KIRO2CLAUDE_REQUEST_LOG_FILE,
+    clientKeysFile: env.KIRO2CLAUDE_CLIENT_KEYS_FILE,
     requestLogDays: env.KIRO2CLAUDE_REQUEST_LOG_DAYS,
     poolMaxInflight: env.KIRO2CLAUDE_POOL_MAX_INFLIGHT,
     poolThrottleWaitMs: env.KIRO2CLAUDE_POOL_THROTTLE_WAIT_MS,

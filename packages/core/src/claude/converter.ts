@@ -36,6 +36,7 @@ import {
 } from '../kiro/model/requests/tool.js';
 import { DEFAULT_GPT_CONTEXT_WINDOW } from '../model/schemas/config-schema.js';
 import { getLogger } from '../shared/logger.js';
+import { getRequestContext } from '../shared/request-context.js';
 import { mapToolName } from './converter/tool-name-map.js';
 import { decodeReasoningEnvelope } from './reasoning-envelope.js';
 import { ToolCallTextStripper, type ToolTextRegistry } from './tool-call-text.js';
@@ -657,6 +658,7 @@ interface ConversationIdentity {
  *   - `agentContinuationId`:一个用户轮次一个(`deriveAgentContinuationId`),subagent 也有自己的。
  *   - 顶层 `agentMode`:主会话 `vibe`,subagent 为子 agent 的模式(`kas.body.subagentAgentMode`)。
  * 不知道会话时 id 每请求随机(无从得知两个请求是否属于同一段对话)。
+ * 会话键在派生之前按客户端 Key 分域,见 `scopeSessionKeys`。
  */
 function resolveConversationIdentity(
   req: MessagesRequest,
@@ -674,13 +676,14 @@ function resolveConversationIdentity(
   // `x-claude-code-agent-id` → 独立会话、root 指主线程(同 Codex 的 thread-id,见 `responsesSession`)。
   // metadata 里没有 session 时,请求头的会话键走同一条派生。
   const clientKey = metadataSession ?? headerSessionKey;
-  const clientSession =
+  const clientSession = scopeSessionKeys(
     session ??
-    (clientKey === undefined
-      ? undefined
-      : claudeCodeAgentId
-        ? { key: `${clientKey}\nagent:${claudeCodeAgentId}`, rootKey: clientKey }
-        : { key: clientKey });
+      (clientKey === undefined
+        ? undefined
+        : claudeCodeAgentId
+          ? { key: `${clientKey}\nagent:${claudeCodeAgentId}`, rootKey: clientKey }
+          : { key: clientKey }),
+  );
   const rootKey = clientSession?.rootKey;
   const conversationId =
     clientSession === undefined
@@ -696,6 +699,25 @@ function resolveConversationIdentity(
       : uuidv4(),
     agentMode: rootKey !== undefined ? kasBody.subagentAgentMode : kasBody.agentMode,
   };
+}
+
+/**
+ * 多 Key 模式下,非系统客户端 Key(`ctx.clientKey`,鉴权钩子写入)的会话键前面加上 Key id,
+ * 主键和父会话键都加。会话键是客户端自己报的(metadata 里的 session、`x-session-id` 等请求头、
+ * OpenAI 的 `prompt_cache_key`),两个 Key 报同一个值时,不分域就会得到同一个 conversationId,
+ * 共用号池粘性与 GPT 的按会话缓存。系统 Key 不加前缀,老客户端的上游会话 id 逐字节不变。
+ *
+ * 放在这里而不是各协议 handler:Claude、Chat、Responses 三条路都经过这一处派生,哪个 handler
+ * 都漏不掉。Key 从请求上下文读,同 `stripPluginUsage`(见 `resolvePluginUsageExtensions`)。
+ * 只改派生用的种子,会话形态(`sess_` 前缀、subagent 的 root 与 agentMode)照旧。
+ */
+function scopeSessionKeys(session: ClientSession | undefined): ClientSession | undefined {
+  const keyId = getRequestContext()?.clientKey?.id;
+  if (session === undefined || keyId === undefined) return session;
+  const scope = (key: string) => `client-key:${keyId}\n${key}`;
+  return session.rootKey === undefined
+    ? { key: scope(session.key) }
+    : { key: scope(session.key), rootKey: scope(session.rootKey) };
 }
 
 /**

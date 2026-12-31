@@ -53,6 +53,26 @@ export interface RequestContext {
    */
   promptTokens?: { tokens: number; estimated: boolean; context?: string };
   /**
+   * Client key that authenticated the request (multi-key mode, `shared/auth-hook.ts`). Unset for
+   * the system key `KIRO2CLAUDE_API_KEY`, so everything keyed on it behaves as before.
+   */
+  clientKey?: { id: string };
+  /**
+   * Tokens of this request for the client key's usage, summed by the `core:client-keys`
+   * usage-finish hook and committed when the request ends (`keys/client-key-usage.ts`).
+   */
+  clientKeyTokens?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+  };
+  /**
+   * Set by `noteRequestError`: the request ended in an error, also one sent in-band after a 200.
+   * Kept on the context because the request-log draft exists only while the request log is on.
+   */
+  errored?: boolean;
+  /**
    * Request-audit outcome (`reject:<label>` / `allow[:labels]`, `shared/request-audit.ts`);
    * unset when no plugin registered an audit hook. For the access-log line in `index.ts`.
    */

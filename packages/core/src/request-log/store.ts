@@ -46,6 +46,8 @@ export interface RequestLogEntry {
   poolPick?: PoolPick;
   /** Whether the client identified its conversation; unset on rows before it was recorded and off the Claude route. */
   hasSession?: boolean;
+  /** Client key that made the request (multi-key mode); unset for the system key and on rows before it was recorded. */
+  clientKeyId?: string;
   errorType?: string;
   errorMessage?: string;
   errorDetail?: string;
@@ -62,6 +64,7 @@ export interface RequestLogFilter {
   since?: number;
   until?: number;
   accountId?: string;
+  clientKeyId?: string;
   model?: string;
   /** `ok` = no error recorded and status < 400; `error` = the rest. */
   status?: 'ok' | 'error';
@@ -114,6 +117,18 @@ export interface RequestLogAccountRow {
   avgTtftMs?: number;
 }
 
+/** Totals of one client key; `clientKeyId` unset = the system key (and rows logged before keys existed). */
+export interface RequestLogClientKeyRow {
+  clientKeyId?: string;
+  requests: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  credits: number;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,6 +167,7 @@ CREATE TABLE IF NOT EXISTS requests (
   accounting TEXT,
   pool_pick TEXT,
   has_session INTEGER,
+  client_key_id TEXT,
   audit TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
@@ -173,6 +189,7 @@ const ADDED_COLUMNS: [string, string][] = [
   ['accounting', 'TEXT'],
   ['pool_pick', 'TEXT'],
   ['has_session', 'INTEGER'],
+  ['client_key_id', 'TEXT'],
   ['audit', 'TEXT'],
 ];
 
@@ -283,6 +300,7 @@ function fromRow(r: Row): RequestLogEntry {
     accounting: accountingOf(r.accounting),
     poolPick: poolPickOf(r.pool_pick),
     hasSession: flag(r.has_session),
+    clientKeyId: str(r.client_key_id),
     errorType: str(r.error_type),
     errorMessage: str(r.error_message),
     errorDetail: str(r.error_detail),
@@ -307,6 +325,10 @@ function where(filter: RequestLogFilter): { sql: string; params: unknown[] } {
   if (filter.accountId) {
     parts.push('account_id = ?');
     params.push(filter.accountId);
+  }
+  if (filter.clientKeyId) {
+    parts.push('client_key_id = ?');
+    params.push(filter.clientKeyId);
   }
   if (filter.model) {
     parts.push('model = ?');
@@ -357,14 +379,14 @@ export class RequestLogStore {
         cache_read_tokens, cache_write_tokens, context_tokens, credits, metering_lost,
         stop_reason, tool_names, empty_attempts, error_type, error_message, error_detail,
         client_disconnected, client_ip, user_agent, throttle_retries, throttle_wait_ms, accounting,
-        pool_pick, has_session, audit
+        pool_pick, has_session, client_key_id, audit
       ) VALUES (
         @ts, @reqId, @method, @path, @model, @stream, @thinking, @effort, @accountId, @accountName,
         @accountsTried, @status, @durationMs, @ttftMs, @inputTokens, @outputTokens,
         @cacheReadTokens, @cacheWriteTokens, @contextTokens, @credits, @meteringLost,
         @stopReason, @toolNames, @emptyAttempts, @errorType, @errorMessage, @errorDetail,
         @clientDisconnected, @clientIp, @userAgent, @throttleRetries, @throttleWaitMs, @accounting,
-        @poolPick, @hasSession, @audit
+        @poolPick, @hasSession, @clientKeyId, @audit
       )`);
   }
 
@@ -405,6 +427,7 @@ export class RequestLogStore {
       accounting: e.accounting ?? null,
       poolPick: e.poolPick ?? null,
       hasSession: e.hasSession === undefined ? null : e.hasSession ? 1 : 0,
+      clientKeyId: e.clientKeyId ?? null,
       audit: e.audit ?? null,
     });
   }
@@ -486,6 +509,21 @@ export class RequestLogStore {
       coldRequests: Number(r.cold_requests),
       avgTtftMs: num(r.avg_ttft_ms),
     }));
+  }
+
+  /**
+   * Totals per client key, most requests first; the system key's rows (no key id) form one row
+   * of their own, after the keys with as many requests.
+   */
+  byClientKey(filter: RequestLogFilter): RequestLogClientKeyRow[] {
+    const w = where(filter);
+    const rows = this.#db
+      .prepare(`
+        SELECT client_key_id, ${TOKEN_SUMS_SQL}
+        FROM requests ${w.sql}
+        GROUP BY client_key_id ORDER BY requests DESC, client_key_id IS NULL, client_key_id`)
+      .all(...w.params) as Row[];
+    return rows.map((r) => ({ clientKeyId: str(r.client_key_id), ...tokenSums(r) }));
   }
 
   /** Credits of every request that started at or after `since` (ms), all accounts; 0 when none. */
@@ -617,6 +655,7 @@ export function entryFromDraft(
     accounting: d.usage?.accounting,
     poolPick: d.poolPick,
     hasSession: d.hasSession,
+    clientKeyId: d.clientKeyId,
     errorType: d.errorType,
     errorMessage: d.errorMessage,
     errorDetail: d.errorDetail?.slice(0, 1000),

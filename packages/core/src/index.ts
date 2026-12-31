@@ -17,6 +17,8 @@ import {
 } from '@kiro2claude/plugin-api';
 import Fastify from 'fastify';
 import { initGptContextWindow } from './claude/converter.js';
+import { ClientKeyStore } from './keys/client-key-store.js';
+import { clientKeyUsageHook } from './keys/client-key-usage.js';
 import { runStartupAutoCapture } from './kiro/auto-capture.js';
 import { runBootstrapLogin } from './kiro/bootstrap-login.js';
 import { verifyInstalledKiroCliVersion } from './kiro/cli-version.js';
@@ -344,6 +346,28 @@ async function main(): Promise<void> {
     }
   }
 
+  // 4.6. 客户端 Key(多 Key):号池 + 管理密钥时启用。系统 Key(KIRO2CLAUDE_API_KEY)照旧可用、
+  // 不进这个文件;文件不存在 = 没有别的 Key,行为和以前一样。读不了就不启动:带着空列表跑会让
+  // 所有客户端 Key 401,之后的写入还会覆盖掉原文件。单凭据模式不启用。
+  let clientKeys: ClientKeyStore | undefined;
+  if (pool && config.adminKey) {
+    clientKeys = new ClientKeyStore(
+      config.clientKeysFile ??
+        path.join(
+          path.dirname(path.resolve(config.accountsFile ?? 'accounts.json')),
+          'client-keys.json',
+        ),
+    );
+    try {
+      clientKeys.load();
+    } catch (e) {
+      logger.error(`读取客户端 Key 文件 ${clientKeys.filePath} 失败: ${(e as Error).message}`);
+      process.exit(1);
+    }
+    const n = clientKeys.list().length;
+    if (n > 0) logger.info(`客户端 Key：${n} 个，文件 ${clientKeys.filePath}`);
+  }
+
   // 5. 初始化 count_tokens 配置
   initCountTokensConfig({
     apiUrl: config.countTokensApiUrl,
@@ -394,8 +418,8 @@ async function main(): Promise<void> {
       // method/url 原本只在 Fastify 内置的 `incoming request` 里出现;内置日志
       // 已关闭(见上),故在这里补齐——否则请求路径在日志中不可见。
       // pool_pick(号池为什么选这个号,取值见 `PoolPick`)只在号池模式下有,has_session 只在
-      // Claude 路由有,audit(插件请求前审计的结论)只在有插件注册审计钩子时有;pino 丢弃
-      // undefined,其它请求这一行不变。
+      // Claude 路由有,client_key_id 只在非系统 Key 的请求上有,audit(插件请求前审计的结论)
+      // 只在有插件注册审计钩子时有;pino 丢弃 undefined,其它请求这一行不变。
       getLogger().info({
         msg: 'request completed',
         method: request.method,
@@ -404,6 +428,7 @@ async function main(): Promise<void> {
         duration_ms: duration,
         pool_pick: ctx.poolPick,
         has_session: ctx.hasSession,
+        client_key_id: ctx.clientKey?.id,
         audit: ctx.audit,
       });
     }
@@ -427,6 +452,7 @@ async function main(): Promise<void> {
   // 标记（见下）——所以 deps 抽成一个 const 复用，避免两处漂移。
   const claudeRouteDeps = {
     apiKey,
+    clientKeys,
     kiroProvider,
     extractThinking: config.extractThinking,
     identityOverride: config.identityOverride,
@@ -570,6 +596,10 @@ async function main(): Promise<void> {
   }
 
   // 注册在所有插件之后:hook 按注册顺序执行,这样能读到 derived 插件覆写后的缓存拆分。
+  // 客户端 Key 的 credits 在这里累加(失败、断连也算),token 和调用次数在请求结束时记。
+  if (clientKeys) {
+    hookBus.registerUsageFinish('core:client-keys', clientKeyUsageHook(clientKeys));
+  }
   if (requestLog) {
     hookBus.registerUsageFinish('core:request-log', (event) => {
       noteRequestLog({ usage: requestLogUsage(event) });
@@ -605,6 +635,7 @@ async function main(): Promise<void> {
     } catch (e) {
       logger.error(`关闭服务器失败: ${(e as Error).message}`);
     }
+    clientKeys?.flush();
     requestLog?.close();
     egress?.stopAll();
     process.exit(0);

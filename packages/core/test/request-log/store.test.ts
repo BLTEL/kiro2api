@@ -288,6 +288,44 @@ describe('RequestLogStore', () => {
     expect(store.byAccount({ model: 'none' })).toEqual([]);
   });
 
+  it('adds the client key column to an older request log, old rows stay unset', () => {
+    store.close();
+    const file = path.join(dir, 'before-keys.db');
+    new RequestLogStore(file).close();
+    const old = new Database(file);
+    old.exec('ALTER TABLE requests DROP COLUMN client_key_id');
+    old.exec(
+      "INSERT INTO requests (ts, req_id, method, path, stream, status, duration_ms) VALUES (1, 'legacy', 'POST', '/x', 0, 200, 5)",
+    );
+    old.close();
+
+    store = new RequestLogStore(file);
+    store.insert(entry({ ts: 2, reqId: 'keyed', clientKeyId: 'k1' }));
+    const items = store.list({}, 10, 0).items;
+    expect(items.map((i) => [i.reqId, i.clientKeyId])).toEqual([
+      ['keyed', 'k1'],
+      ['legacy', undefined],
+    ]);
+  });
+
+  it('byClientKey totals per client key; system key rows (no id) form their own row', () => {
+    store.insert(entry({ clientKeyId: 'k1', credits: 1 }));
+    store.insert(entry({ clientKeyId: 'k1', status: 402, errorType: 'billing_error', credits: 0 }));
+    store.insert(entry({ clientKeyId: 'k2', credits: 0.5 }));
+    store.insert(entry({ clientKeyId: undefined, credits: 0.25 }));
+    const rows = store.byClientKey({});
+    expect(rows.map((r) => [r.clientKeyId, r.requests, r.failed, r.credits])).toEqual([
+      ['k1', 2, 1, 1],
+      ['k2', 1, 0, 0.5],
+      [undefined, 1, 0, 0.25],
+    ]);
+    expect(rows[0]).toMatchObject({ inputTokens: 200, outputTokens: 100 });
+    expect(store.byClientKey({ since: 5_000 })).toEqual([]);
+    expect(store.list({ clientKeyId: 'k2' }, 10, 0).items.map((i) => i.clientKeyId)).toEqual([
+      'k2',
+    ]);
+  });
+
   it('facets list models and the latest name of each account', () => {
     store.insert(entry({ accountId: 'a', accountName: '旧名', model: 'm2' }));
     store.insert(entry({ accountId: 'a', accountName: '新名', model: 'm1' }));
@@ -382,6 +420,11 @@ describe('entryFromDraft', () => {
     const bare = entryFromDraft(base, () => 'Alpha');
     expect(bare.poolPick).toBeUndefined();
     expect(bare.hasSession).toBeUndefined();
+  });
+
+  it('carries the client key id', () => {
+    expect(entryFromDraft({ ...base, clientKeyId: 'k1' }, () => 'Alpha').clientKeyId).toBe('k1');
+    expect(entryFromDraft(base, () => 'Alpha').clientKeyId).toBeUndefined();
   });
 
   it('omits accountsTried when only one account served the request', () => {
