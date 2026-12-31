@@ -1,3 +1,10 @@
+## [1.17.1](https://github.com/BLTEL/kiro2api/compare/v1.17.0...v1.17.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **kiro:** 升 kiro-cli fixture 到 3.14.0 并对齐新 wire ([e72a334](https://github.com/BLTEL/kiro2api/commit/e72a3347377578ed387c2a01561c49827880d6c1))
+
 # [1.17.0](https://github.com/BLTEL/kiro2api/compare/v1.16.0...v1.17.0) (2026-12-31)
 
 
