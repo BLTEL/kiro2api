@@ -32,7 +32,7 @@ import {
   requireKasTarget,
 } from './client-profile.js';
 import type { KiroCredentials } from './model/credentials.js';
-import { credentialEffectiveApiRegion } from './model/credentials.js';
+import { apiKeyOf, credentialEffectiveApiRegion } from './model/credentials.js';
 import {
   drainBufferBody,
   drainStreamBody,
@@ -134,7 +134,8 @@ export class KiroProvider {
       body: requestBody,
       buildUrl: (c) => this.runtimeUrl(c),
       buildHost: (c) => this.buildHost(c),
-      buildHeaders: (_c, token, host) => buildKasHeaders('generateAssistantResponse', token, host),
+      buildHeaders: (c, token, host) =>
+        buildKasHeaders('generateAssistantResponse', token, host, c),
       transformBody: (body, credentials) =>
         KiroProvider.injectProfileArn(body, credentials.profileArn),
       axiosConfig: {
@@ -155,7 +156,7 @@ export class KiroProvider {
       body: requestBody,
       buildUrl: (c) => this.runtimeUrl(c),
       buildHost: (c) => this.buildHost(c),
-      buildHeaders: (_c, token, host) => buildKasHeaders('invokeMcp', token, host),
+      buildHeaders: (c, token, host) => buildKasHeaders('invokeMcp', token, host, c),
       transformBody: (body, credentials) =>
         KiroProvider.injectProfileArn(body, credentials.profileArn),
       kiroAttemptHeader: false,
@@ -190,15 +191,30 @@ function buildKasHeaders(
   operation: 'generateAssistantResponse' | 'invokeMcp',
   token: string,
   host: string,
+  credentials: KiroCredentials,
 ): Record<string, string | false> {
   const profile = getKiroClientProfile();
   return {
     ...SUPPRESS_AXIOS_DEFAULTS,
     ...(operation === 'invokeMcp' ? profile.kas.mcpStaticHeaders : profile.kas.staticHeaders),
+    ...apiKeyTokenTypeHeader(credentials),
     'x-amz-target': requireKasTarget(profile, operation),
     'user-agent': renderKasUserAgent(profile),
     'x-amz-user-agent': renderKasXAmzUserAgent(profile),
     host,
     Authorization: `Bearer ${token}`,
   };
+}
+
+/**
+ * `tokentype: API_KEY` —— **唯一**一个不来自 client profile 的上游请求头。
+ *
+ * 一个 Kiro API Key 做 bearer 时上游要靠这个头区分凭据类型，不发会按 OIDC token 解析而
+ * 失败。fixture 里没有它：`kas` / `shell` 两个身份都是设备码登录录出来的，抓包样本里
+ * 没有 API Key 会话。**来源：参考实现，未抓包验证**（见 PITFALLS「kiro-cli V3(KAS)的
+ * wire」）。其它凭据一个字节都不变——守卫 `test/static/kiro-wire-v3.test.ts` 把这条偏离
+ * 显式放行并钉死只有这一处、只对 API Key 账号发。
+ */
+function apiKeyTokenTypeHeader(credentials: KiroCredentials): Record<string, string> {
+  return apiKeyOf(credentials) ? { tokentype: 'API_KEY' } : {};
 }

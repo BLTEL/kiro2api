@@ -299,6 +299,7 @@ a { color: var(--accent); }
       <div class="tabs">
         <button class="tab active" data-tab="builder">Builder ID 登录</button>
         <button class="tab" data-tab="idc">IAM Identity Center 登录</button>
+        <button class="tab" data-tab="apikey">API Key</button>
         <button class="tab" data-tab="paste">粘贴或上传凭据</button>
       </div>
 
@@ -316,6 +317,14 @@ a { color: var(--accent); }
         <p class="hint">企业或学校的 IAM Identity Center 账号。Start URL 和 Region 由管理员提供。</p>
       </div>
 
+      <div data-pane="apikey" class="hidden">
+        <div class="row"><label>API Key</label><input id="kKey" placeholder="粘贴 Kiro API Key" autocomplete="off" spellcheck="false"></div>
+        <div class="row"><label>Region</label><input id="kRegion" value="us-east-1"></div>
+        <div class="row"><label>备注名</label><input id="kName" placeholder="可选，留空就用账号邮箱"></div>
+        <button class="primary" id="kAdd">添加</button>
+        <p class="hint">Kiro API Key 本身就是长期凭据，不用登录、也不会刷新。添加时会用它查一次额度，查得到才算验证通过。Key 只存在服务端的 accounts.json 里，页面和日志都不显示。</p>
+      </div>
+
       <div data-pane="paste" class="hidden">
         <div class="drop" id="pDrop">
           <button id="pPick">选择文件</button>
@@ -326,7 +335,7 @@ a { color: var(--accent); }
         <textarea id="pText" placeholder='粘贴 JSON，例如从另一台 kiro2api 导出的账号文件、kiro.rs 的 credentials.json，或 kiro-cli / Kiro IDE 的 token 文件加上注册文件（可以前后连着粘贴）'></textarea>
         <div class="row" style="margin-top:8px"><label>备注名</label><input id="pName" placeholder="可选，只对单个账号生效；导出的文件里自带名字"></div>
         <button class="primary" id="pImport">导入</button>
-        <p class="hint">选中的文件内容会填进上面的文本框，确认后再点导入。需要 refreshToken 加 clientId / clientSecret。GitHub、Google 社交登录的账号不支持。</p>
+        <p class="hint">选中的文件内容会填进上面的文本框，确认后再点导入。需要 refreshToken 加 clientId / clientSecret，或者一个 kiroApiKey。GitHub、Google 社交登录的账号不支持。</p>
       </div>
 
       <div id="loginBox" class="login-box hidden">
@@ -491,7 +500,7 @@ a { color: var(--accent); }
     var m = $('addMsg'); m.textContent = text || ''; m.className = 'msg ' + (ok ? 'ok' : 'bad');
   }
 
-  var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite' };
+  var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite', 'api-key': 'API Key' };
   var egressList = [];
   var egressProbe = {};
   function egressById(id) {
@@ -731,7 +740,8 @@ a { color: var(--accent); }
     m.innerHTML = '<button data-menu="quota">查额度</button>'
       + '<button data-menu="rename">改名</button>'
       + '<button data-menu="export">导出 JSON</button>'
-      + (a.source === 'kiro-cli' ? '' : '<hr><button data-menu="relogin">重新登录</button>'
+      + (a.source === 'kiro-cli' ? '' : '<hr>'
+        + (a.source === 'api-key' ? '' : '<button data-menu="relogin">重新登录</button>')
         + '<button data-menu="paste">粘贴新凭据</button>'
         + '<hr><button class="danger" data-menu="delete">删除</button>');
     document.body.appendChild(m);
@@ -792,6 +802,7 @@ a { color: var(--accent); }
       shown.accounts.forEach(function (x) {
         x.credentials.refreshToken = maskSecret(x.credentials.refreshToken);
         x.credentials.clientSecret = maskSecret(x.credentials.clientSecret);
+        x.credentials.kiroApiKey = maskSecret(x.credentials.kiroApiKey);
       });
       $('xPreview').textContent = JSON.stringify(shown, null, 2);
       $('xCopy').disabled = false; $('xDownload').disabled = false;
@@ -961,6 +972,19 @@ a { color: var(--accent); }
   $('loginCancel').onclick = function () {
     var id = loginId; stopLogin(); if (id) api('DELETE', '/login/' + id).catch(function () {});
     setMsg('已取消登录');
+  };
+  $('kAdd').onclick = function () {
+    var b = this;
+    if (!$('kKey').value.trim()) { setMsg('请填写 API Key'); return; }
+    b.disabled = true; setMsg('添加并验证中…', true);
+    api('POST', '/accounts/api-key', { key: $('kKey').value, region: $('kRegion').value, name: $('kName').value })
+      .then(function (r) {
+        $('kKey').value = '';
+        if (r.verified) setMsg('已添加并验证通过。', true);
+        else setMsg('已添加，但验证失败：' + (r.error || '未知原因'));
+        load();
+      }).catch(function (e) { setMsg('添加失败：' + e.message); })
+      .then(function () { b.disabled = false; });
   };
   $('pImport').onclick = function () {
     var b = this; b.disabled = true; setMsg('导入并验证中…', true);

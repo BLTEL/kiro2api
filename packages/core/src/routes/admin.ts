@@ -274,6 +274,35 @@ export async function registerAdminRoutes(
         },
       );
 
+      // Add an account that authenticates with a Kiro API key. The key is its own bearer, so
+      // there is nothing to log in to: `addAccount` proves it by querying the quota with it.
+      // The key never comes back in the response.
+      api.post<{ Body: { key?: unknown; name?: unknown; region?: unknown } }>(
+        '/accounts/api-key',
+        async (request, reply) => {
+          let key: string | undefined;
+          let name: string | undefined;
+          let region: string | undefined;
+          try {
+            key = optString(request.body?.key, 'key')?.trim();
+            name = optString(request.body?.name, 'name');
+            region = optString(request.body?.region, 'region');
+          } catch (e) {
+            return fail(reply, 400, e);
+          }
+          if (!key) return fail(reply, 400, 'key is required');
+          const result = await pool.addAccount({
+            name,
+            source: 'api-key',
+            credentials: { authMethod: 'api-key', kiroApiKey: key, region },
+          });
+          if (result.duplicate) {
+            return fail(reply, 400, `${result.error} (account ${result.id})`);
+          }
+          return { id: result.id, verified: result.verified, error: result.error };
+        },
+      );
+
       api.patch<IdParams & { Body: { name?: unknown; enabled?: unknown; egress?: unknown } }>(
         '/accounts/:id',
         async (request, reply) => {

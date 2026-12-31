@@ -23,6 +23,7 @@ import {
 import { type EgressHttp, egressHttp } from './egress.js';
 import type { KiroCredentials } from './model/credentials.js';
 import {
+  apiKeyOf,
   credentialEffectiveApiRegion,
   credentialEffectiveAuthRegion,
 } from './model/credentials.js';
@@ -524,6 +525,9 @@ export class SingleTokenManager implements TokenSource {
    */
   async acquireContext(_opts?: AcquireOptions): Promise<CallContext> {
     const log = getLogger();
+    // Before every expiry test: an API key has no expiry and nothing to refresh (see `apiKeyOf`).
+    const apiKey = apiKeyOf(this._credentials);
+    if (apiKey) return this.apiKeyContext(apiKey);
     const needsRefresh =
       isTokenExpired(this._credentials) || isTokenExpiringSoon(this._credentials);
 
@@ -574,11 +578,45 @@ export class SingleTokenManager implements TokenSource {
   }
 
   /**
+   * The context of an API-key credential: the key is the bearer, no refresh, no expiry.
+   * A missing profileArn is still discovered once, exactly as for a refreshed credential.
+   */
+  private async apiKeyContext(apiKey: string): Promise<CallContext> {
+    if (!this._credentials.profileArn && this.resolveMissingProfile) {
+      this._candidate ??= this.resolveMissingProfile(apiKey, this.http());
+      const pending = this._candidate;
+      try {
+        const profile = await pending;
+        return {
+          credentials: {
+            ...this._credentials,
+            profileArn: this._credentials.profileArn ?? profile.profileArn,
+            apiRegion: this._credentials.apiRegion ?? profile.apiRegion,
+          },
+          token: apiKey,
+          egress: this._egress(),
+        };
+      } catch (e) {
+        if (this._candidate === pending) this._candidate = undefined;
+        throw e;
+      }
+    }
+    return { credentials: { ...this._credentials }, token: apiKey, egress: this._egress() };
+  }
+
+  /**
    * 无条件强制刷新 Token（provider 在 401 路径下调用）。
+   *
+   * API Key 凭据没有可刷新的东西，这里直接返回：401 要么是 key 本身被吊销、要么是权限
+   * 问题，再发一次 OIDC `CreateToken` 只会因为缺 clientId 把账号冷却掉。
    */
   async forceRefreshToken(_accountId?: string): Promise<void> {
     const log = getLogger();
     const start = Date.now();
+    if (apiKeyOf(this._credentials)) {
+      log.debug('API key credential has nothing to refresh, skipping');
+      return;
+    }
     // Snapshot the bearer we're about to invalidate BEFORE queuing on the lock.
     const staleToken = this._credentials.accessToken;
     const release = await this._refreshLock.acquire();
