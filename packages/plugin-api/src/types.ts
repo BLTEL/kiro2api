@@ -46,7 +46,7 @@ export interface PluginContext {
   readonly env: NodeJS.ProcessEnv;
   /** Auth API key the host expects on incoming requests. */
   readonly apiKey: string;
-  /** Register usage-finish hooks. */
+  /** Register usage-finish hooks and (since 1.1) request-audit hooks. */
   readonly registerHook: HookRegistrar;
   /**
    * Look up host-provided capabilities by name. Returns undefined if the
@@ -84,9 +84,115 @@ export interface HookRegistrar {
    * skipped.
    */
   onUsageFinish(handler: UsageFinishHook): void;
+
+  /**
+   * @since 1.1
+   *
+   * Register a request-audit handler. The host calls it once per model request
+   * (Claude Messages, OpenAI Chat Completions, OpenAI Responses, and their
+   * `/api/*` mirrors), after the request body is parsed and before anything is
+   * sent upstream: stream and non-stream requests alike, including the hosted
+   * web_search path.
+   *
+   * Handlers run one after another in registration order (the loader's
+   * dependsOn order). The first `reject` wins and later handlers are not
+   * called. A handler that throws, resolves to something other than a
+   * decision, or has not answered within 10 seconds is logged at warn and
+   * counts as `allow` (a late answer is ignored). A rejected request gets
+   * an error body in its endpoint's protocol carrying `message`; upstream is
+   * not called and onUsageFinish does not fire for it.
+   *
+   * The host awaits the handler on the request path, so its latency adds to
+   * every request; a handler calling a slow service should set its own,
+   * shorter timeout.
+   *
+   * Optional so plugins can feature-detect it on a 1.0 host. A plugin that
+   * finds it absent should log a warn rather than fall silent: an audit plugin
+   * that quietly does nothing looks exactly like one that passed everything.
+   */
+  onRequestAudit?(handler: RequestAuditHook): void;
 }
 
 export type UsageFinishHook = (event: UsageFinishEvent) => void | Promise<void>;
+
+/** @since 1.1 */
+export type RequestAuditHook = (
+  event: RequestAuditEvent,
+) => RequestAuditDecision | Promise<RequestAuditDecision>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Request audit event (@since 1.1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Model endpoint a request came in on. The `/api/*` mirrors report the same
+ * value as their full-usage counterparts.
+ */
+export type RequestAuditEndpoint = 'messages' | 'chat-completions' | 'responses';
+
+export interface RequestAuditEvent {
+  readonly endpoint: RequestAuditEndpoint;
+  /** Model identifier as sent by the client. */
+  readonly model: string;
+  /**
+   * Upstream model id the host maps `model` to (e.g. 'claude-opus-5.5'), the
+   * same value as the usage meta key 'kiro.pricedModel'. Undefined when the
+   * host does not know the model: such a request is answered 400 right after
+   * the audit, except on the hosted web_search path, which does not use the
+   * model.
+   */
+  readonly upstreamModel: string | undefined;
+  readonly stream: boolean;
+  /** Request correlation id (the `x-request-id` response header, `reqId` in host logs). */
+  readonly reqId: string;
+  /** Reserved for multi-key auth: id of the client API key. Always undefined on this host. */
+  readonly clientKeyId?: string;
+  /**
+   * The user text this request sends upstream as the current turn: the text
+   * blocks of every `user` message after the last `assistant` message, in
+   * order and unmodified (the host merges that run of user messages into one
+   * upstream turn, so a request cannot hide text in an earlier message of the
+   * run). String content counts as one block. Tool results, images and
+   * documents are left out, so a tool-result turn without text gives an empty
+   * array. System prompts, `role:"system"` messages, earlier turns and tool
+   * definitions are never included. A request ending in assistant content
+   * (prefill) gives the user messages before that content.
+   *
+   * OpenAI requests are read after the host converted them to the Messages
+   * shape. On the OpenAI endpoints a remote (http/https) image URL, which the
+   * host cannot forward, shows up here as the host's fixed placeholder text.
+   */
+  readonly lastUserTextBlocks: readonly string[];
+}
+
+export type RequestAuditDecision =
+  | {
+      readonly action: 'allow';
+      /** Short label for host logs (see `label` below). */
+      readonly label?: string;
+    }
+  | {
+      readonly action: 'reject';
+      /**
+       * HTTP status of the error response. Sent as 400 unless it is a 4xx other
+       * than 401, 403, 408, 409 and 429: clients read 401 / 403 as a revoked API
+       * key (and a billing relay in front of the gateway drops the account on
+       * 403), and SDKs retry 408 / 409 / 429 on their own.
+       */
+      readonly status: number;
+      /**
+       * Error message sent to the client verbatim, cut to 500 code points (never
+       * splitting a surrogate pair). Keep it neutral: no category, matched
+       * keyword, hash or service name.
+       */
+      readonly message: string;
+      /**
+       * Short machine-readable label, recorded in the host's access log line and
+       * admin request log (`audit` field) and cut to 64 characters. Never sent
+       * to the client.
+       */
+      readonly label: string;
+    };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Upstream capabilities
