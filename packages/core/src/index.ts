@@ -394,7 +394,8 @@ async function main(): Promise<void> {
       // method/url 原本只在 Fastify 内置的 `incoming request` 里出现;内置日志
       // 已关闭(见上),故在这里补齐——否则请求路径在日志中不可见。
       // pool_pick(号池为什么选这个号,取值见 `PoolPick`)只在号池模式下有,has_session 只在
-      // Claude 路由有;pino 丢弃 undefined,其它请求这一行不变。
+      // Claude 路由有,audit(插件请求前审计的结论)只在有插件注册审计钩子时有;pino 丢弃
+      // undefined,其它请求这一行不变。
       getLogger().info({
         msg: 'request completed',
         method: request.method,
@@ -403,6 +404,7 @@ async function main(): Promise<void> {
         duration_ms: duration,
         pool_pick: ctx.poolPick,
         has_session: ctx.hasSession,
+        audit: ctx.audit,
       });
     }
     done();
@@ -542,9 +544,7 @@ async function main(): Promise<void> {
     for (const { plugin } of discovered) {
       const scopedCtx: PluginContext = {
         ...pluginCtxBase,
-        registerHook: {
-          onUsageFinish: (handler) => hookBus.registerUsageFinish(plugin.name, handler),
-        },
+        registerHook: hookBus.registrarFor(plugin.name),
       };
       try {
         // 拒绝 apiVersion 与 host 主版本不兼容的 plugin(契约保证;loader 发现期不校验

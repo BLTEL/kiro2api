@@ -1,6 +1,6 @@
 # 编写 kiro2claude 插件
 
-插件在不改动 core 的前提下,为 kiro2claude 网关扩展额外路由与 wire 字段变更。契约由 [`@kiro2claude/plugin-api`](../packages/plugin-api/) 提供。
+插件在不改动 core 的前提下,为 kiro2claude 网关扩展额外路由、wire 字段变更与请求前审计。契约由 [`@kiro2claude/plugin-api`](../packages/plugin-api/) 提供。
 
 > 本项目不发布到 npm。获取契约的方式:clone 本仓库后在其 pnpm workspace 内开发(依赖写 `"@kiro2claude/plugin-api": "workspace:*"`),或参照 `packages/plugin-api/` 的契约类型自行实现。
 
@@ -100,10 +100,55 @@ Capability 是 host 在不暴露内部类型的前提下提供的命名服务。
 ```ts
 interface HookRegistrar {
   onUsageFinish(handler: (event: UsageFinishEvent) => void | Promise<void>): void;
+  /** @since 1.1 */
+  onRequestAudit?(
+    handler: (event: RequestAuditEvent) => RequestAuditDecision | Promise<RequestAuditDecision>,
+  ): void;
 }
 ```
 
 `onUsageFinish` 在每次上游响应结束时至多触发一次,在 core 写出 wire usage 之前,插件可读取 meta 键并改写 usage。上游中途报错时,只要已经收到计量帧(流式另含已向客户端提交的情况)也会触发,好让计量插件记账,此时的改写不会上 wire。多个插件按注册顺序(`dependsOn` 拓扑序)依次执行;handler 抛错由 host 捕获,打 warn 后跳过,不影响响应。
+
+### 请求前审计(`onRequestAudit`,1.1 起)
+
+`onRequestAudit` 在每个模型请求发上游之前调用一次:Claude Messages、OpenAI Chat Completions、OpenAI Responses 三个端点,含 `/api/*` 镜像,流式与非流式都算,只带 hosted `web_search` 工具的 Messages 请求也算。调用点在请求体解析、转成统一的 Messages 形状之后,分流式 / 非流式之前(Messages 还在 web_search 分流之前)。
+
+它是可选成员:1.0 的 host 没有它,插件写 `ctx.registerHook.onRequestAudit?.(handler)` 做特性检测。
+
+```ts
+interface RequestAuditEvent {
+  readonly endpoint: 'messages' | 'chat-completions' | 'responses';
+  readonly model: string;                    // 客户端发来的模型名
+  readonly upstreamModel: string | undefined; // mapModel 后的上游 id,同 kiro.pricedModel;不认识的模型为 undefined
+  readonly stream: boolean;
+  readonly reqId: string;                    // 同响应头 x-request-id
+  readonly clientKeyId?: string;             // 预留给多客户端 Key,当前 host 恒为 undefined
+  readonly lastUserTextBlocks: readonly string[];
+}
+
+type RequestAuditDecision =
+  | { action: 'allow'; label?: string }
+  | { action: 'reject'; status: number; message: string; label: string };
+```
+
+`lastUserTextBlocks` 是最后一条 `user` 消息的 text 块,按原顺序、不做改写;字符串内容算一块。工具结果、图片、文档不在里面,所以只有工具结果的那一轮是空数组。system、历史轮次、工具定义都不给。OpenAI 请求给的是转成 Messages 形状之后的内容。`upstreamModel` 为 `undefined` 的请求审计之后会回 400,只有 web_search 分支不看模型、照常发上游,所以它也要审。
+
+host 的执行规则:
+
+- 按注册顺序逐个 `await`,第一个 `reject` 生效,后面的 handler 不再调用。
+- handler 抛错,或者返回的不是 `allow` / `reject` 决定:打一行 warn,按放行处理,接着调下一个。
+- 没有插件注册时,host 不构造事件,请求路径没有额外开销。
+- `status` 不在 400–499,或者是 408 / 409 / 429(SDK 会自动重试的状态码),一律改成 400。
+- `message` 原样作为错误文案发给客户端,空的换成中性默认文案。文案要中性:不写类别、命中的关键词、哈希或服务名。
+- `label` 只进 host 日志,截到 64 个字符,不上 wire。
+
+被拒的请求按端点协议回错误体:Messages 是 `{"error":{"type":"invalid_request_error","message":…}}`,两个 OpenAI 端点是 `{"error":{"message":…,"type":"invalid_request_error","param":null,"code":null}}`。流式请求被拒时还没开始写 SSE,所以回的是同样的 JSON 错误体和状态码。被拒的请求不发上游,也不触发 `onUsageFinish`。
+
+host 记录结论:每请求那一行 `request completed` 日志多一个 `audit` 字段,admin 请求日志多一列 `audit`,取值是 `reject:<label>`,或 `allow`、`allow:<label>[,<label>…]`(放行的 label 按调用顺序,失败的 handler 记 `hook_error`);没有插件注册时这个字段不出现。拒绝时另打一行 warn(`request rejected by audit hook`,带插件名、label、状态码),请求日志的错误详情记 `audit_rejected`。host 不记用户原文,插件自己的日志也不要记。
+
+handler 在请求路径上被 `await`,它的耗时直接加到每个请求上;要调外部服务的插件自己控制超时。
+
+**为什么不用 `ctx.app.addHook('preHandler')`**:插件注册时模型路由已经建好,但 Fastify 的 `addHook` 会同步到已有的子作用域,所以根实例上的 preHandler 其实能跑到模型路由(`packages/core/test/routes/request-audit.test.ts` 钉住了这一点)。问题在于它拿到的是各协议的原始请求体,还没校验、没转换,会跑在 health、admin、`/kiro` 等所有路由上,也没有协议对应的错误体和请求日志记录。`onRequestAudit` 把这些交给 host。
 
 ### Meta 键
 
@@ -161,6 +206,8 @@ OpenAI 端点并入 `addExtension` 的扩展;`overrideStandardField` 只取 `cac
 ## 契约的版本管理
 
 `@kiro2claude/plugin-api` 遵循 semver(破坏性改动 = major,策略见 `packages/plugin-api/src/types.ts` 头注释)。插件声明 `apiVersion: '1.x'` 以接入整条 1.x 线。host 注册前用 `assertApiVersion` 校验,只接受字面量 `'1.x'`,其它取值跳过该插件。
+
+1.x 线内只加可选成员,用 `@since` 标注。1.1 加了 `HookRegistrar.onRequestAudit`;同一个插件要兼容 1.0 的 host,调用前先判断它在不在。
 
 当 2.0 落地(破坏性变更)时,适配后把插件的 `apiVersion` 改为 `'2.x'`。
 

@@ -52,6 +52,11 @@ export interface RequestContext {
    * for models whose framing is unmeasured.
    */
   promptTokens?: { tokens: number; estimated: boolean; context?: string };
+  /**
+   * Request-audit outcome (`reject:<label>` / `allow[:labels]`, `shared/request-audit.ts`);
+   * unset when no plugin registered an audit hook. For the access-log line in `index.ts`.
+   */
+  audit?: string;
 }
 
 export const requestContextStorage = new AsyncLocalStorage<RequestContext>();
