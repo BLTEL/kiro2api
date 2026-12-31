@@ -18,7 +18,9 @@
  * - Longer TTLs come first: in prompt order, no 1h breakpoint after a 5m one.
  * - Thinking, redacted thinking and empty text blocks cannot carry a marker.
  * - Each breakpoint walks back at most {@link CACHE_LOOKBACK_POSITIONS} positions to find an
- *   earlier entry (the breakpoint's own position is step 0).
+ *   earlier entry (the breakpoint's own position is step 0). A run of consecutive `tool_use`
+ *   blocks counts as one position, and so does a run of consecutive `tool_result` blocks; this
+ *   follows Anthropic's docs, the reference implementation counts every block.
  * - A prefix shorter than the model's minimum ({@link minCacheableTokens}) is never cached.
  */
 

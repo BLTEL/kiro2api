@@ -603,3 +603,70 @@ describe('多轮对话(Claude Code 形态:system 断点 + 末条消息断点)', 
     );
   });
 });
+
+describe('往回查的计数:连续 tool_use、连续 tool_result 各算一个位置(按 Anthropic 文档)', () => {
+  const toolUses = (turn: number): Json[] =>
+    Array.from({ length: 15 }, (_, i) => ({
+      type: 'tool_use',
+      id: `t${turn}-${i}`,
+      name: 'Read',
+      input: { path: `/f/${turn}/${i}` },
+    }));
+  const toolResults = (turn: number, cache?: Json): Json[] =>
+    Array.from({ length: 15 }, (_, i) => {
+      const block: Json = {
+        type: 'tool_result',
+        tool_use_id: `t${turn}-${i}`,
+        content: `body ${turn}-${i}`,
+      };
+      if (cache && i === 14) block.cache_control = cache;
+      return block;
+    });
+  const request = (messages: Json[]) => profileOf({ model: MODEL, system: LONG, messages });
+
+  it('一轮 15 个并行 tool_use + 15 个 tool_result,下一轮往回能查到上一轮的写入点', () => {
+    const turn1: Json[] = [
+      { role: 'user', content: LONG },
+      { role: 'assistant', content: [text('Reading files.'), ...toolUses(1)] },
+    ];
+    const first = request([...turn1, { role: 'user', content: toolResults(1, marker()) }]);
+    const written = lastBlockOf(first, 1);
+    expect(first.breakpoints).toEqual([{ position: written, ttl: '5m' }]);
+    const ledger = new Set([first.positions[written]?.prefixHash]);
+
+    const second = request([
+      ...turn1,
+      { role: 'user', content: toolResults(1) },
+      { role: 'assistant', content: [text('Reading more.'), ...toolUses(2)] },
+      { role: 'user', content: toolResults(2, marker()) },
+    ]);
+    const from = lastBlockOf(second, 3);
+    expect(second.breakpoints).toEqual([{ position: from, ttl: '5m' }]);
+    // 按块数是 31 步(15 个 tool_use + 1 个 text + 15 个 tool_result),合并后是 3 步
+    expect(from - written).toBe(31);
+    expect(findCacheHit(second, (h) => ledger.has(h))).toEqual({
+      position: written,
+      tokens: first.positions[written]?.cumulativeTokens,
+      prefixHash: first.positions[written]?.prefixHash,
+    });
+  });
+
+  it('文字块和 tool_use 交替时每块各算一个:第 20 个命中,第 21 个不中', () => {
+    const alternating: Json[] = Array.from({ length: 30 }, (_, i) =>
+      i % 2 === 0
+        ? text(`step ${i}`)
+        : { type: 'tool_use', id: `a${i}`, name: 'Read', input: { i } },
+    );
+    alternating[29] = { ...(alternating[29] as Json), cache_control: marker() };
+    const profile = request([
+      { role: 'user', content: LONG },
+      { role: 'assistant', content: alternating },
+      { role: 'user', content: 'next' },
+    ]);
+    const p = lastBlockOf(profile, 1);
+    expect(profile.breakpoints).toEqual([{ position: p, ttl: '5m' }]);
+    const hashAt = (back: number) => profile.positions[p - back]?.prefixHash as string;
+    expect(findCacheHit(profile, (h) => h === hashAt(20))?.position).toBe(p - 20);
+    expect(findCacheHit(profile, (h) => h === hashAt(21))).toBeUndefined();
+  });
+});

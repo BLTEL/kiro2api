@@ -35,6 +35,12 @@
  *   4. dropped where the cumulative tokens are below the model's minimum.
  * Lookups (`findCacheHit`) walk back from the same positions, so a read never reaches into the
  * last message either.
+ *
+ * Lookback counting: the hash chain keeps one position per block, but the 20-position walk counts
+ * a run of consecutive `tool_use` blocks as one step, and a run of consecutive `tool_result`
+ * blocks as one step (`lookbackIndex`). This follows Anthropic's prompt-caching docs; the
+ * reference implementation counts every block. Counting per block, a Claude Code turn with more
+ * than about 10 parallel calls would push the previous turn's entry out of the window.
  */
 
 import { createHash, type Hash } from 'node:crypto';
@@ -67,6 +73,11 @@ export interface CachePosition {
   readonly cumulativeTokens: number;
   /** Hash of the prefix through this position: the ledger key. */
   readonly prefixHash: string;
+  /**
+   * Step number for the lookback window. Consecutive `tool_use` blocks share one, as do
+   * consecutive `tool_result` blocks; every other position has its own. Ascending.
+   */
+  readonly lookbackIndex: number;
 }
 
 export interface CacheSimProfile {
@@ -368,17 +379,24 @@ export function buildCacheSimProfile(body: unknown): CacheSimPlan {
   writePiece(running, Buffer.from(HASH_VERSION));
   writePiece(running, Buffer.from(model));
   let cumulative = 0;
+  let lookbackIndex = -1;
+  let previousRun: unknown;
   const positions: CachePosition[] = segments.map((segment) => {
     const bytes = Buffer.from(pythonJson(segment.signature, true));
     writePiece(running, bytes);
     const tokens = memoizedTokens(segment, bytes);
     cumulative += tokens;
+    const run = segment.kind === 'block' ? (segment.signature.v as Json).type : undefined;
+    const joinsRun = (run === 'tool_use' || run === 'tool_result') && run === previousRun;
+    if (!joinsRun) lookbackIndex++;
+    previousRun = run;
     return {
       kind: segment.kind,
       messageIndex: segment.messageIndex,
       tokens,
       cumulativeTokens: cumulative,
       prefixHash: running.copy().digest('base64url'),
+      lookbackIndex,
     };
   });
 
@@ -420,9 +438,9 @@ export function buildCacheSimProfile(body: unknown): CacheSimPlan {
 
 /**
  * The longest cached prefix: from each breakpoint, walk back up to
- * {@link CACHE_LOOKBACK_POSITIONS} positions (the breakpoint itself is step 0) and stop at the
- * first position `isCached` accepts. Read-only: the caller's ledger decides what counts as cached
- * (scope, expiry) and nothing is renewed here.
+ * {@link CACHE_LOOKBACK_POSITIONS} lookback steps (`lookbackIndex`; the breakpoint's own step is
+ * 0) and stop at the first position `isCached` accepts. Read-only: the caller's ledger decides
+ * what counts as cached (scope, expiry) and nothing is renewed here.
  */
 export function findCacheHit(
   profile: CacheSimProfile,
@@ -431,10 +449,13 @@ export function findCacheHit(
   let best: CachePosition | undefined;
   let bestIndex = -1;
   for (const { position } of profile.breakpoints) {
-    const floor = Math.max(0, position - CACHE_LOOKBACK_POSITIONS, bestIndex + 1);
-    for (let index = position; index >= floor; index--) {
+    const start = profile.positions[position];
+    if (start === undefined) continue;
+    for (let index = position; index > bestIndex; index--) {
       const candidate = profile.positions[index];
-      if (candidate !== undefined && isCached(candidate.prefixHash)) {
+      if (candidate === undefined) break;
+      if (start.lookbackIndex - candidate.lookbackIndex > CACHE_LOOKBACK_POSITIONS) break;
+      if (isCached(candidate.prefixHash)) {
         best = candidate;
         bestIndex = index;
         break;
