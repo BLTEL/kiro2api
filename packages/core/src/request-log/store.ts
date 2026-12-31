@@ -482,6 +482,27 @@ export class RequestLogStore {
     }));
   }
 
+  /** Credits of every request that started at or after `since` (ms), all accounts; 0 when none. */
+  creditsSince(since: number): number {
+    const r = this.#db
+      .prepare('SELECT COALESCE(SUM(credits), 0) AS credits FROM requests WHERE ts >= ?')
+      .get(since) as Row;
+    return Number(r.credits);
+  }
+
+  /**
+   * Requests of one account since `since` (ms) whose metering was lost: billed upstream, but
+   * the gateway got no billing frame to record (`isMeteringLost` in claude/stream.ts).
+   */
+  meteringLostSince(accountId: string, since: number): number {
+    const r = this.#db
+      .prepare(
+        'SELECT COUNT(*) AS n FROM requests WHERE account_id = ? AND ts >= ? AND metering_lost = 1',
+      )
+      .get(accountId, since) as Row;
+    return Number(r.n);
+  }
+
   /** Values seen in the log, for the filter dropdowns. */
   facets(): { models: string[]; accounts: { id: string; name: string }[] } {
     const models = this.#db
