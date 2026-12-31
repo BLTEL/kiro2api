@@ -103,6 +103,7 @@ import type { KiroCredentials } from '../kiro/model/credentials.js';
 import type { UsageBreakdown, UsageLimitsResponse } from '../kiro/model/usage-limits.js';
 import { cachedPrefixTokens, type PromptShape } from '../kiro/prompt-cache.js';
 import { ProviderError } from '../kiro/provider-error.js';
+import { reloadFromSqlite, type SqliteCredentialSource } from '../kiro/sqlite-credentials.js';
 import {
   type CredentialPersistence,
   RefreshTokenInvalidError,
@@ -116,6 +117,7 @@ import type {
   TokenSource,
 } from '../kiro/token-source.js';
 import type { Config } from '../model/config.js';
+import { constantTimeEq } from '../shared/auth.js';
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext, type RequestContext } from '../shared/request-context.js';
 import {
@@ -515,10 +517,13 @@ export class AccountPool implements TokenSource {
   /** Quota queries the pool started on its own, one per account. */
   readonly #quotaChecks = new Map<string, Promise<void>>();
   #sweepTimer: NodeJS.Timeout | undefined;
+  /** kiro-cli's SQLite store; re-read for duplicate checks, kiro-cli may have refreshed the token. */
+  readonly #kiroCliSource: SqliteCredentialSource | undefined;
 
   constructor(config: Config, store: AccountStore, kiroCli?: LoadedCredentials) {
     this.#config = config;
     this.#store = store;
+    this.#kiroCliSource = kiroCli?.source;
     let renamed = false;
     for (const account of store.list()) {
       if (account.source === KIRO_CLI_ACCOUNT_ID) continue;
@@ -1002,8 +1007,27 @@ export class AccountPool implements TokenSource {
     });
   }
 
-  /** Keep an imported account even when its initial quota check fails. */
-  async addAccount(input: NewAccount): Promise<{ id: string; verified: boolean; error?: string }> {
+  /**
+   * Keep an imported account even when its initial quota check fails.
+   *
+   * A refresh token some account already holds (disabled and kiro-cli accounts included; for
+   * kiro-cli also the token in its SQLite now) is refused: two accounts refreshing one token
+   * invalidate each other. Nothing is added; the result is `duplicate`, carries the holder's id
+   * and names it. The check is synchronous and runs before the first `await`, so two imports of
+   * one token at the same time cannot both pass it.
+   */
+  async addAccount(
+    input: NewAccount,
+  ): Promise<{ id: string; verified: boolean; duplicate?: true; error?: string }> {
+    const holder = this.#holderOf(input.credentials.refreshToken);
+    if (holder) {
+      return {
+        id: holder.account.id,
+        verified: false,
+        duplicate: true,
+        error: `credential already exists in account "${holder.account.name}" (same refresh token); not added`,
+      };
+    }
     const id = newAccountId();
     const account: StoredAccount = {
       id,
@@ -1035,7 +1059,38 @@ export class AccountPool implements TokenSource {
       await this.refreshAccount(id);
       return { id, verified: true };
     } catch {
-      return { id, verified: false, error: '账号已保存，额度查询失败，请稍后重试查额度' };
+      return {
+        id,
+        verified: false,
+        error: 'account saved, but the quota query failed; query its quota again later',
+      };
+    }
+  }
+
+  /** The account whose current credential has this refresh token. Compared in constant time. */
+  #holderOf(refreshToken: string | undefined): Slot | undefined {
+    if (!refreshToken) return undefined;
+    for (const s of this.#slots.values()) {
+      const held = s.manager.credentials().refreshToken;
+      if (held && constantTimeEq(held, refreshToken)) return s;
+    }
+    const cli = this.#slots.get(KIRO_CLI_ACCOUNT_ID);
+    const onDisk = cli && this.#kiroCliDiskRefreshToken();
+    if (onDisk && constantTimeEq(onDisk, refreshToken)) return cli;
+    return undefined;
+  }
+
+  /**
+   * The refresh token in kiro-cli's SQLite right now, read-only. kiro-cli refreshes and writes
+   * back on its own while the pool still holds the old one. Unreadable = not compared: a broken
+   * store must not fail an import.
+   */
+  #kiroCliDiskRefreshToken(): string | undefined {
+    if (!this.#kiroCliSource) return undefined;
+    try {
+      return reloadFromSqlite(this.#kiroCliSource)?.credentials.refreshToken;
+    } catch {
+      return undefined;
     }
   }
 

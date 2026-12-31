@@ -54,6 +54,8 @@ export interface RequestLogEntry {
   clientDisconnected: boolean;
   clientIp?: string;
   userAgent?: string;
+  /** Request-audit outcome (`reject:<label>` / `allow[:labels]`); unset without an audit hook. */
+  audit?: string;
 }
 
 export type NewRequestLogEntry = Omit<RequestLogEntry, 'id'>;
@@ -165,7 +167,8 @@ CREATE TABLE IF NOT EXISTS requests (
   accounting TEXT,
   pool_pick TEXT,
   has_session INTEGER,
-  client_key_id TEXT
+  client_key_id TEXT,
+  audit TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
 CREATE INDEX IF NOT EXISTS requests_account_ts ON requests (account_id, ts);
@@ -187,6 +190,7 @@ const ADDED_COLUMNS: [string, string][] = [
   ['pool_pick', 'TEXT'],
   ['has_session', 'INTEGER'],
   ['client_key_id', 'TEXT'],
+  ['audit', 'TEXT'],
 ];
 
 const FAILED_SQL = '(status >= 400 OR error_type IS NOT NULL)';
@@ -303,6 +307,7 @@ function fromRow(r: Row): RequestLogEntry {
     clientDisconnected: r.client_disconnected === 1,
     clientIp: str(r.client_ip),
     userAgent: str(r.user_agent),
+    audit: str(r.audit),
   };
 }
 
@@ -374,14 +379,14 @@ export class RequestLogStore {
         cache_read_tokens, cache_write_tokens, context_tokens, credits, metering_lost,
         stop_reason, tool_names, empty_attempts, error_type, error_message, error_detail,
         client_disconnected, client_ip, user_agent, throttle_retries, throttle_wait_ms, accounting,
-        pool_pick, has_session, client_key_id
+        pool_pick, has_session, client_key_id, audit
       ) VALUES (
         @ts, @reqId, @method, @path, @model, @stream, @thinking, @effort, @accountId, @accountName,
         @accountsTried, @status, @durationMs, @ttftMs, @inputTokens, @outputTokens,
         @cacheReadTokens, @cacheWriteTokens, @contextTokens, @credits, @meteringLost,
         @stopReason, @toolNames, @emptyAttempts, @errorType, @errorMessage, @errorDetail,
         @clientDisconnected, @clientIp, @userAgent, @throttleRetries, @throttleWaitMs, @accounting,
-        @poolPick, @hasSession, @clientKeyId
+        @poolPick, @hasSession, @clientKeyId, @audit
       )`);
   }
 
@@ -423,6 +428,7 @@ export class RequestLogStore {
       poolPick: e.poolPick ?? null,
       hasSession: e.hasSession === undefined ? null : e.hasSession ? 1 : 0,
       clientKeyId: e.clientKeyId ?? null,
+      audit: e.audit ?? null,
     });
   }
 
@@ -656,5 +662,6 @@ export function entryFromDraft(
     clientDisconnected: d.clientDisconnected ?? false,
     clientIp: d.clientIp,
     userAgent: d.userAgent?.slice(0, 500),
+    audit: d.audit,
   };
 }

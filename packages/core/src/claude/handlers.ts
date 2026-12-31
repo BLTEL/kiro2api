@@ -14,6 +14,7 @@ import { serializeKiroRequest } from '../kiro/model/requests/kiro.js';
 import type { KiroProvider } from '../kiro/provider.js';
 import type { HookBus } from '../plugin-host/index.js';
 import { getLogger } from '../shared/logger.js';
+import { auditRequest } from '../shared/request-audit.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteRequestLog, noteRouting } from '../shared/request-log.js';
 import { countAllTokens } from '../token.js';
@@ -22,6 +23,7 @@ import {
   type ConversionResult,
   convertRequest,
   extractSessionId,
+  mapModel,
   reasoningLogFields,
   responseThinkingEnabled,
   toKiroRequest,
@@ -128,6 +130,22 @@ export function createPostMessages(deps: PostMessagesDeps) {
     const headerSession =
       metadataSession === undefined ? sessionHeader(request.headers) : undefined;
     noteRouting({ hasSession: metadataSession !== undefined || headerSession !== undefined });
+
+    // 插件请求前审计:在 web_search 分流与流式 / 非流式分流之前,一处覆盖全部发上游的路径
+    // (只带 web_search 工具的请求同样把搜索词发到上游账号)。守卫 test/static/request-audit-placement.test.ts。
+    const rejection = await auditRequest(deps.hookBus, {
+      endpoint: 'messages',
+      model: payload.model,
+      upstreamModel: mapModel(payload.model),
+      stream: requestMeta.stream,
+      messages: payload.messages,
+    });
+    if (rejection) {
+      reply
+        .status(rejection.status)
+        .send(createErrorResponse('invalid_request_error', rejection.message));
+      return;
+    }
 
     const provider = deps.kiroProvider;
 

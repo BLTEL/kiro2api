@@ -72,6 +72,11 @@ export interface RequestContext {
    * Kept on the context because the request-log draft exists only while the request log is on.
    */
   errored?: boolean;
+  /**
+   * Request-audit outcome (`reject:<label>` / `allow[:labels]`, `shared/request-audit.ts`);
+   * unset when no plugin registered an audit hook. For the access-log line in `index.ts`.
+   */
+  audit?: string;
 }
 
 export const requestContextStorage = new AsyncLocalStorage<RequestContext>();
