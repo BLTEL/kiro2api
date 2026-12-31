@@ -177,7 +177,25 @@ importers:
       '@kiro2claude/plugin-api':
         specifier: workspace:*
         version: link:../plugin-api
+      axios:
+        specifier: ^1.15.0
+        version: 1.18.1
+      better-sqlite3:
+        specifier: ^11.10.0
+        version: 11.10.0
+      http-proxy-agent:
+        specifier: ^7.0.2
+        version: 7.0.2
+      https-proxy-agent:
+        specifier: ^7.0.6
+        version: 7.0.6
+      socks-proxy-agent:
+        specifier: ^10.1.0
+        version: 10.1.0
     devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^7.6.13
+        version: 7.6.13
       '@types/node':
         specifier: ^22.19.17
         version: 22.20.1

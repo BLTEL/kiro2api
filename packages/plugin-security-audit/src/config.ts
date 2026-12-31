@@ -1,24 +1,39 @@
 import type { PluginLogger } from '@kiro2claude/plugin-api';
+import {
+  DEFAULT_MODERATION_THRESHOLDS,
+  MODERATION_CATEGORIES,
+  type ModerationCategory,
+} from './moderation.js';
 
 /**
  * Configuration for the security-audit plugin. Every variable is read from
  * `ctx.env` at startup (the host config schema does not know plugin keys).
  * Out-of-range values are logged at warn and fall back to the default below.
+ * The API key and the proxy URL (which may contain credentials) are never
+ * logged.
  */
 
 export const SECURITY_AUDIT_ENV_PREFIX = 'KIRO2CLAUDE_SECURITY_AUDIT_';
 
 export type AuditMode = 'observe' | 'pre_block';
 export type KeywordMode = 'keyword_and_api' | 'keyword_only' | 'api_only';
+export type FailMode = 'open' | 'closed';
 
 export const DEFAULT_MODELS: readonly string[] = ['claude-opus-5.5', 'claude-sonnet-5.5'];
 export const DEFAULT_REJECT_MESSAGE = 'This request cannot be processed.';
 export const DEFAULT_MAX_TEXT_CHARS = 12_000;
 export const DEFAULT_CREDENTIAL_SCAN_MIN_INDICATORS = 2;
 export const CREDENTIAL_SCAN_MIN_INDICATORS_RANGE = [2, 4] as const;
+export const DEFAULT_API_BASE_URL = 'https://api.openai.com';
+export const DEFAULT_API_MODEL = 'omni-moderation-latest';
+export const DEFAULT_API_TIMEOUT_MS = 3_000;
+export const DEFAULT_API_MAX_INFLIGHT = 32;
+export const DEFAULT_VERDICT_CACHE_SECS = 3_600;
+export const DEFAULT_FAIL_MODE: FailMode = 'open';
 
 const MODE_VALUES: readonly AuditMode[] = ['observe', 'pre_block'];
 const KEYWORD_MODE_VALUES: readonly KeywordMode[] = ['keyword_and_api', 'keyword_only', 'api_only'];
+const FAIL_MODE_VALUES: readonly FailMode[] = ['open', 'closed'];
 
 export interface AuditConfig {
   readonly enabled: boolean;
@@ -33,6 +48,22 @@ export interface AuditConfig {
   readonly rejectStatus: number;
   readonly rejectMessage: string;
   readonly maxTextChars: number;
+  /** OpenAI moderation API key; empty = no API call (`error:no_key`). */
+  readonly apiKey: string;
+  /** Origin without `/v1`, e.g. `https://api.openai.com`. */
+  readonly apiBaseUrl: string;
+  readonly apiModel: string;
+  readonly apiTimeoutMs: number;
+  readonly apiMaxInflight: number;
+  /** Empty = direct connection (never HTTP(S)_PROXY from the environment). */
+  readonly apiProxyUrl: string;
+  /** Per-category thresholds; 0 disables that category. */
+  readonly thresholds: Readonly<Record<ModerationCategory, number>>;
+  readonly failMode: FailMode;
+  readonly hashBlacklist: boolean;
+  /** SQLite file for the moderation-hit blacklist; empty = memory only. */
+  readonly dbFile: string;
+  readonly verdictCacheSecs: number;
 }
 
 function envName(name: string): string {
@@ -110,6 +141,85 @@ function parseModels(raw: string | undefined, logger: PluginLogger): ReadonlySet
   return new Set(models);
 }
 
+function parseBaseUrl(raw: string | undefined, logger: PluginLogger): string {
+  const value = raw?.trim();
+  if (value == null || value === '') return DEFAULT_API_BASE_URL;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('unsupported');
+    return value.replace(/\/+$/, '');
+  } catch {
+    logger.warn(
+      { env: envName('API_BASE_URL'), fallback: DEFAULT_API_BASE_URL },
+      'plugin-security-audit: invalid API base URL, using default',
+    );
+    return DEFAULT_API_BASE_URL;
+  }
+}
+
+function parseProxyUrl(raw: string | undefined, logger: PluginLogger): string {
+  const value = raw?.trim() ?? '';
+  if (value === '') return '';
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:', 'socks:', 'socks4:', 'socks5:', 'socks5h:'].includes(url.protocol)) {
+      throw new Error('unsupported');
+    }
+    return value;
+  } catch {
+    logger.warn(
+      { env: envName('API_PROXY_URL'), fallback: 'direct' },
+      'plugin-security-audit: invalid API proxy URL, using direct connection',
+    );
+    return '';
+  }
+}
+
+function parseThresholds(
+  raw: string | undefined,
+  logger: PluginLogger,
+): Readonly<Record<ModerationCategory, number>> {
+  const thresholds: Record<ModerationCategory, number> = { ...DEFAULT_MODERATION_THRESHOLDS };
+  const value = raw?.trim();
+  if (value == null || value === '') return thresholds;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    logger.warn(
+      { env: envName('THRESHOLDS'), fallback: 'default' },
+      'plugin-security-audit: THRESHOLDS is not valid JSON, using defaults',
+    );
+    return thresholds;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    logger.warn(
+      { env: envName('THRESHOLDS'), fallback: 'default' },
+      'plugin-security-audit: THRESHOLDS must be a JSON object, using defaults',
+    );
+    return thresholds;
+  }
+  let invalid = 0;
+  for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!(MODERATION_CATEGORIES as readonly string[]).includes(name)) {
+      invalid++;
+      continue;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+      invalid++;
+      continue;
+    }
+    thresholds[name as ModerationCategory] = value;
+  }
+  if (invalid > 0) {
+    logger.warn(
+      { env: envName('THRESHOLDS'), invalid_entries: invalid },
+      'plugin-security-audit: invalid threshold entries were ignored',
+    );
+  }
+  return thresholds;
+}
+
 export function parseConfig(env: NodeJS.ProcessEnv, logger: PluginLogger): AuditConfig {
   const mode = parseEnumValue(env[envName('MODE')], MODE_VALUES, 'observe', 'MODE', logger);
   const keywordMode = parseEnumValue(
@@ -120,6 +230,7 @@ export function parseConfig(env: NodeJS.ProcessEnv, logger: PluginLogger): Audit
     logger,
   );
   const rejectMessageRaw = env[envName('REJECT_MESSAGE')]?.trim();
+  const apiModelRaw = env[envName('API_MODEL')]?.trim();
   return {
     enabled: parseBoolValue(env[envName('ENABLED')], false, 'ENABLED', logger),
     mode,
@@ -158,6 +269,44 @@ export function parseConfig(env: NodeJS.ProcessEnv, logger: PluginLogger): Audit
       1,
       Number.MAX_SAFE_INTEGER,
       'MAX_TEXT_CHARS',
+      logger,
+    ),
+    apiKey: env[envName('API_KEY')] ?? '',
+    apiBaseUrl: parseBaseUrl(env[envName('API_BASE_URL')], logger),
+    apiModel: apiModelRaw == null || apiModelRaw === '' ? DEFAULT_API_MODEL : apiModelRaw,
+    apiTimeoutMs: parseIntegerValue(
+      env[envName('API_TIMEOUT_MS')],
+      DEFAULT_API_TIMEOUT_MS,
+      100,
+      30_000,
+      'API_TIMEOUT_MS',
+      logger,
+    ),
+    apiMaxInflight: parseIntegerValue(
+      env[envName('API_MAX_INFLIGHT')],
+      DEFAULT_API_MAX_INFLIGHT,
+      1,
+      1024,
+      'API_MAX_INFLIGHT',
+      logger,
+    ),
+    apiProxyUrl: parseProxyUrl(env[envName('API_PROXY_URL')], logger),
+    thresholds: parseThresholds(env[envName('THRESHOLDS')], logger),
+    failMode: parseEnumValue(
+      env[envName('FAIL_MODE')],
+      FAIL_MODE_VALUES,
+      DEFAULT_FAIL_MODE,
+      'FAIL_MODE',
+      logger,
+    ),
+    hashBlacklist: parseBoolValue(env[envName('HASH_BLACKLIST')], true, 'HASH_BLACKLIST', logger),
+    dbFile: env[envName('DB_FILE')]?.trim() ?? '',
+    verdictCacheSecs: parseIntegerValue(
+      env[envName('VERDICT_CACHE_SECS')],
+      DEFAULT_VERDICT_CACHE_SECS,
+      0,
+      31_536_000,
+      'VERDICT_CACHE_SECS',
       logger,
     ),
   };

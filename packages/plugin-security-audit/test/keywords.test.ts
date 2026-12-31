@@ -82,9 +82,9 @@ describe('parseKeywordSource', () => {
 describe('performance', () => {
   it('scans 10k keywords against a 128k-character text in under a second', () => {
     const { logger } = createLogger();
-    const keywords = Array.from({ length: MAX_KEYWORDS - 1 }, (_, i) => `敏感词${i}号`);
+    const keywords = Array.from({ length: MAX_KEYWORDS }, (_, i) => `敏感词${i}号`);
     const set = parseKeywordSource(JSON.stringify({ perf: keywords }), logger);
-    expect(set.size).toBe(MAX_KEYWORDS - 1);
+    expect(set.size).toBe(MAX_KEYWORDS);
     const text = '安全内容abc，'.repeat(Math.ceil(128_000 / 7)).slice(0, 128_000);
     expect(text.length).toBe(128_000);
 

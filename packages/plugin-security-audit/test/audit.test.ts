@@ -172,7 +172,7 @@ function fakeContext(
   registerHook: PluginContext['registerHook'],
 ): PluginContext {
   return {
-    app: {} as PluginContext['app'],
+    app: { addHook: () => {} } as unknown as PluginContext['app'],
     logger: log.logger,
     env,
     apiKey: 'host-key',
@@ -230,6 +230,31 @@ describe('plugin registration', () => {
         (entry) => (entry as { required_api?: string }).required_api === 'onRequestAudit',
       ),
     ).toBe(true);
+  });
+
+  it('logs api_key_set without the API key value', async () => {
+    const log = createLogger();
+    const hooks: unknown[] = [];
+    const registerHook = {
+      onUsageFinish: () => {},
+      onRequestAudit: (h: unknown) => hooks.push(h),
+    } as unknown as PluginContext['registerHook'];
+    await plugin.register(
+      fakeContext(
+        {
+          KIRO2CLAUDE_SECURITY_AUDIT_ENABLED: 'true',
+          KIRO2CLAUDE_SECURITY_AUDIT_API_KEY: 'sk-super-secret',
+        },
+        log,
+        registerHook,
+      ),
+    );
+    expect(hooks).toHaveLength(1);
+    const startup = log.info.find(
+      (entry) => (entry as { api_key_set?: boolean }).api_key_set === true,
+    );
+    expect(startup).toBeDefined();
+    expect(JSON.stringify(log.info) + JSON.stringify(log.warn)).not.toContain('sk-super-secret');
   });
 
   it('does not load keyword files in api_only mode', async () => {

@@ -1,12 +1,23 @@
 import type { PluginLogger } from '@kiro2claude/plugin-api';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_API_BASE_URL,
+  DEFAULT_API_MAX_INFLIGHT,
+  DEFAULT_API_MODEL,
+  DEFAULT_API_TIMEOUT_MS,
   DEFAULT_CREDENTIAL_SCAN_MIN_INDICATORS,
+  DEFAULT_FAIL_MODE,
   DEFAULT_MAX_TEXT_CHARS,
   DEFAULT_MODELS,
   DEFAULT_REJECT_MESSAGE,
+  DEFAULT_VERDICT_CACHE_SECS,
   parseConfig,
 } from '../src/config.js';
+import {
+  DEFAULT_MODERATION_THRESHOLDS,
+  MODERATION_CATEGORIES,
+  type ModerationCategory,
+} from '../src/moderation.js';
 
 function createLogger(): { logger: PluginLogger; warnings: object[] } {
   const warnings: object[] = [];
@@ -99,5 +110,93 @@ describe('parseConfig', () => {
     const config = parseConfig({ KIRO2CLAUDE_SECURITY_AUDIT_MODELS: ' , , ' }, logger);
     expect([...config.models]).toEqual([...DEFAULT_MODELS]);
     expect(warnings).toHaveLength(1);
+  });
+
+  it('uses the documented moderation defaults', () => {
+    const { logger, warnings } = createLogger();
+    const config = parseConfig({}, logger);
+    expect(config).toMatchObject({
+      apiKey: '',
+      apiBaseUrl: DEFAULT_API_BASE_URL,
+      apiModel: DEFAULT_API_MODEL,
+      apiTimeoutMs: DEFAULT_API_TIMEOUT_MS,
+      apiMaxInflight: DEFAULT_API_MAX_INFLIGHT,
+      apiProxyUrl: '',
+      failMode: DEFAULT_FAIL_MODE,
+      hashBlacklist: true,
+      dbFile: '',
+      verdictCacheSecs: DEFAULT_VERDICT_CACHE_SECS,
+    });
+    expect(config.thresholds).toEqual(DEFAULT_MODERATION_THRESHOLDS);
+    expect(warnings).toEqual([]);
+  });
+
+  it('reads moderation overrides and partial thresholds', () => {
+    const { logger, warnings } = createLogger();
+    const config = parseConfig(
+      {
+        KIRO2CLAUDE_SECURITY_AUDIT_API_KEY: 'sk-test-key',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_BASE_URL: 'https://moderation.internal/openai/',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_MODEL: 'custom-model',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_TIMEOUT_MS: '2500',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_MAX_INFLIGHT: '4',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_PROXY_URL: 'socks5://127.0.0.1:1080',
+        KIRO2CLAUDE_SECURITY_AUDIT_THRESHOLDS: JSON.stringify({ hate: 0.9, violence: 0 }),
+        KIRO2CLAUDE_SECURITY_AUDIT_FAIL_MODE: 'closed',
+        KIRO2CLAUDE_SECURITY_AUDIT_HASH_BLACKLIST: 'false',
+        KIRO2CLAUDE_SECURITY_AUDIT_DB_FILE: '/data/blocked.db',
+        KIRO2CLAUDE_SECURITY_AUDIT_VERDICT_CACHE_SECS: '60',
+      },
+      logger,
+    );
+    expect(config.apiKey).toBe('sk-test-key');
+    expect(config.apiBaseUrl).toBe('https://moderation.internal/openai');
+    expect(config.apiModel).toBe('custom-model');
+    expect(config.apiTimeoutMs).toBe(2500);
+    expect(config.apiMaxInflight).toBe(4);
+    expect(config.apiProxyUrl).toBe('socks5://127.0.0.1:1080');
+    expect(config.thresholds).toEqual({
+      ...DEFAULT_MODERATION_THRESHOLDS,
+      hate: 0.9,
+      violence: 0,
+    });
+    expect(config.failMode).toBe('closed');
+    expect(config.hashBlacklist).toBe(false);
+    expect(config.dbFile).toBe('/data/blocked.db');
+    expect(config.verdictCacheSecs).toBe(60);
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns and falls back for invalid moderation config values', () => {
+    const { logger, warnings } = createLogger();
+    const config = parseConfig(
+      {
+        KIRO2CLAUDE_SECURITY_AUDIT_API_BASE_URL: 'ftp://example.com',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_PROXY_URL: 'not a url',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_TIMEOUT_MS: '10',
+        KIRO2CLAUDE_SECURITY_AUDIT_API_MAX_INFLIGHT: '0',
+        KIRO2CLAUDE_SECURITY_AUDIT_THRESHOLDS: JSON.stringify({ hate: 2, unknown: 0.5 }),
+        KIRO2CLAUDE_SECURITY_AUDIT_FAIL_MODE: 'sometimes',
+        KIRO2CLAUDE_SECURITY_AUDIT_VERDICT_CACHE_SECS: '-1',
+      },
+      logger,
+    );
+    expect(config.apiBaseUrl).toBe(DEFAULT_API_BASE_URL);
+    expect(config.apiProxyUrl).toBe('');
+    expect(config.apiTimeoutMs).toBe(DEFAULT_API_TIMEOUT_MS);
+    expect(config.apiMaxInflight).toBe(DEFAULT_API_MAX_INFLIGHT);
+    expect(config.thresholds).toEqual(DEFAULT_MODERATION_THRESHOLDS);
+    expect(config.failMode).toBe(DEFAULT_FAIL_MODE);
+    expect(config.verdictCacheSecs).toBe(DEFAULT_VERDICT_CACHE_SECS);
+    expect(warnings.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('every moderation category has a default threshold in [0, 1]', () => {
+    const keys = Object.keys(DEFAULT_MODERATION_THRESHOLDS) as ModerationCategory[];
+    expect(keys.sort()).toEqual([...MODERATION_CATEGORIES].sort());
+    for (const category of MODERATION_CATEGORIES) {
+      expect(DEFAULT_MODERATION_THRESHOLDS[category]).toBeGreaterThanOrEqual(0);
+      expect(DEFAULT_MODERATION_THRESHOLDS[category]).toBeLessThanOrEqual(1);
+    }
   });
 });
