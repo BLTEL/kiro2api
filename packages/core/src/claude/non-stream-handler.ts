@@ -19,6 +19,7 @@ import type { HookBus } from '../plugin-host/index.js';
 import { getLogger } from '../shared/logger.js';
 import { noteRequestErrorDetail, noteRequestLog } from '../shared/request-log.js';
 import { estimateOutputTokens } from '../token.js';
+import { commitRequestCacheSim } from './cache-sim/meter.js';
 import type { MessageHandlerResult } from './empty-capture.js';
 import { mapProviderError } from './error-mapper.js';
 import { reduceKiroResponse } from './non-stream-reduce.js';
@@ -341,6 +342,11 @@ export async function handleNonStreamRequest(
       msg: 'non-stream event distribution',
       event_counts: finalEventCounts,
     });
+
+    // 下游模拟缓存:非流式在发出响应之前提交。这里是唯一的成功出口(空流、上游错误都在
+    // 上面返回了),usage 已经算完,响应体已经拼好,只差写出去。提交幂等,关闭时这行
+    // 什么都不做。见 claude/cache-sim/meter.ts。
+    commitRequestCacheSim();
 
     reply.send(responseBody);
     return { emptyResponse: false, emptyAttempts };

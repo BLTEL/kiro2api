@@ -30,6 +30,20 @@ export interface Config {
    * admin key only; defaults to `client-keys.json` next to the accounts file.
    */
   clientKeysFile?: string;
+  /**
+   * Downstream cache simulation (`claude/cache-sim/meter.ts`): show clients the cache split
+   * Anthropic would report for the `cache_control` they sent, Claude Messages endpoints only.
+   * It changes what clients are billed, so it is off by default; with it off nothing about the
+   * wire changes. The gateway's own exact accounting is untouched either way and keeps paying
+   * for the accounts.
+   */
+  cacheSim: boolean;
+  /** Lower bound on a simulated entry's lifetime, seconds (default 3600; 0 = as declared). */
+  cacheSimTtlFloorS: number;
+  /** Ledger file; defaults to `cache-sim.json` next to the accounts file. */
+  cacheSimFile?: string;
+  /** Ledger entry cap; over it, the entries hit longest ago go first (default 100000). */
+  cacheSimMaxEntries: number;
   /** Days of request log to keep (default 30). 0 turns the request log off. Pool mode with an admin key only. */
   requestLogDays: number;
   /**

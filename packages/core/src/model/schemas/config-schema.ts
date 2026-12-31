@@ -42,6 +42,16 @@ export const DEFAULT_GPT_CONTEXT_WINDOW = 922_000;
  */
 export const DEFAULT_REQUEST_BODY_LIMIT_MB = 50;
 
+/**
+ * 下游模拟缓存的两个默认值(`claude/cache-sim/meter.ts`)。放在这里而不是 meter.ts:
+ * `model/` 在依赖方向上位于 `claude/` 之前,schema 不能反向 import 它(同
+ * `DEFAULT_GPT_CONTEXT_WINDOW` 的处理)。
+ *
+ * floor 3600:客户端声明 5 分钟的条目也按 1 小时有效,下游在 5 分钟外继续命中。
+ */
+export const DEFAULT_CACHE_SIM_TTL_FLOOR_S = 3600;
+export const DEFAULT_CACHE_SIM_MAX_ENTRIES = 100_000;
+
 // ============================================================================
 // Field-level parsers
 // ============================================================================
@@ -216,6 +226,26 @@ export const envSchema = z.object({
   // Client keys besides KIRO2CLAUDE_API_KEY (pool mode with an admin key only): JSON file,
   // default client-keys.json next to the accounts file.
   KIRO2CLAUDE_CLIENT_KEYS_FILE: optionalString(),
+  // 下游模拟缓存(claude/cache-sim):按客户端请求里的 `cache_control` 模拟 Anthropic 的
+  // prompt cache 给下游看,只作用于 Claude Messages 两个端点。改的是下游账单,默认关;
+  // 关闭时 wire 上的字节与没有这个功能时完全一样。见 Config.cacheSim 与踩坑「下游模拟缓存」。
+  KIRO2CLAUDE_CACHE_SIM: boolField(false),
+  // 缓存条目有效期的下限(秒):实际有效期 = max(客户端声明的 TTL, 本值)。默认 3600,
+  // 即客户端声明 5 分钟的也按 1 小时算;0 = 完全按客户端声明。
+  KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S: intField(
+    'KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S',
+    DEFAULT_CACHE_SIM_TTL_FLOOR_S,
+    { min: 0, max: 3600 },
+  ),
+  // 模拟缓存账本文件,默认是 accounts 文件同目录的 `cache-sim.json`。只存哈希、token 数
+  // 和过期时间,不存请求内容。
+  KIRO2CLAUDE_CACHE_SIM_FILE: optionalString(),
+  // 账本条目数上限,超出时按最后命中时间淘汰。
+  KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES: intField(
+    'KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES',
+    DEFAULT_CACHE_SIM_MAX_ENTRIES,
+    { min: 1, max: 10_000_000 },
+  ),
   KIRO2CLAUDE_REQUEST_LOG_DAYS: intField('KIRO2CLAUDE_REQUEST_LOG_DAYS', 30, { min: 0, max: 3650 }),
   // 号池调度(见 pool/account-pool.ts 头注释):限速等、不换号;只有额度 / 凭据问题才换号。
   // 单账号在途上限:只影响新会话 / 新 subagent 的落点;0 = 不限。
@@ -329,6 +359,10 @@ export function envToConfig(env: ParsedEnv): Config {
     accountsFile: env.KIRO2CLAUDE_ACCOUNTS_FILE,
     requestLogFile: env.KIRO2CLAUDE_REQUEST_LOG_FILE,
     clientKeysFile: env.KIRO2CLAUDE_CLIENT_KEYS_FILE,
+    cacheSim: env.KIRO2CLAUDE_CACHE_SIM,
+    cacheSimTtlFloorS: env.KIRO2CLAUDE_CACHE_SIM_TTL_FLOOR_S,
+    cacheSimFile: env.KIRO2CLAUDE_CACHE_SIM_FILE,
+    cacheSimMaxEntries: env.KIRO2CLAUDE_CACHE_SIM_MAX_ENTRIES,
     requestLogDays: env.KIRO2CLAUDE_REQUEST_LOG_DAYS,
     poolMaxInflight: env.KIRO2CLAUDE_POOL_MAX_INFLIGHT,
     poolThrottleWaitMs: env.KIRO2CLAUDE_POOL_THROTTLE_WAIT_MS,

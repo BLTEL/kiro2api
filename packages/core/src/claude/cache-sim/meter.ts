@@ -33,7 +33,12 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  DEFAULT_CACHE_SIM_MAX_ENTRIES,
+  DEFAULT_CACHE_SIM_TTL_FLOOR_S,
+} from '../../model/schemas/config-schema.js';
 import { getLogger } from '../../shared/logger.js';
+import { getRequestContext, type RequestContext } from '../../shared/request-context.js';
 import {
   buildCacheSimProfile,
   type CacheHit,
@@ -49,9 +54,6 @@ import type { CacheTtl } from './protocol.js';
 const SCOPE_VERSION = 'v1';
 
 const SAVE_INTERVAL_MS = 60_000;
-
-export const DEFAULT_CACHE_SIM_TTL_FLOOR_S = 3600;
-export const DEFAULT_CACHE_SIM_MAX_ENTRIES = 100_000;
 
 const TTL_SECONDS: Record<CacheTtl, number> = { '5m': 300, '1h': 3600 };
 
@@ -357,6 +359,44 @@ export function buildCacheSimSnapshot(body: unknown, scope: string): CacheSimSna
   return freezeCacheSim(body, scope)?.snapshot;
 }
 
+/**
+ * Per-request state, off the request context: `shared/` sits below `claude/` in the dependency
+ * order, so `RequestContext` cannot name a type from here. Keyed on the context object, which
+ * AsyncLocalStorage already carries through the whole request, so nothing has to be threaded
+ * through the handler signatures.
+ */
+const perRequest = new WeakMap<RequestContext, CacheSimFreeze>();
+
+/**
+ * Freezes this request's lookup and keeps it on the request context, for the handler to call
+ * once before dispatch. Returns what the wire and the request log then read via
+ * {@link requestCacheSim}; calling it twice keeps the first freeze (an empty-stream retry must
+ * not shift the numbers mid-request).
+ */
+export function freezeRequestCacheSim(body: unknown, clientKeyId: string | undefined): void {
+  const ctx = getRequestContext();
+  if (!enabled || ctx === undefined || perRequest.has(ctx)) return;
+  const freeze = freezeCacheSim(body, cacheSimScope(clientKeyId));
+  if (freeze) perRequest.set(ctx, freeze);
+}
+
+/** This request's frozen lookup; `undefined` when it is not simulated. */
+export function requestCacheSim(): CacheSimSnapshot | undefined {
+  const ctx = getRequestContext();
+  return ctx === undefined ? undefined : perRequest.get(ctx)?.snapshot;
+}
+
+/** The request log's `cache_sim` column for this request: `on`, the skip reason, or unset. */
+export function requestCacheSimReason(): string | undefined {
+  const ctx = getRequestContext();
+  return ctx === undefined ? undefined : perRequest.get(ctx)?.reason;
+}
+
+/** Commits this request's frozen lookup; see {@link commitCacheSimSnapshot} for when to call it. */
+export function commitRequestCacheSim(): void {
+  commitCacheSimSnapshot(requestCacheSim());
+}
+
 // ---------------------------------------------------------------------------
 // Commit
 // ---------------------------------------------------------------------------
@@ -437,19 +477,27 @@ export function scaleCacheSimSplit(snapshot: CacheSimSnapshot, total: number): C
     return { inputTokens: total, cacheReadTokens: 0, cacheWriteTokens: 0, cacheCreation: zero };
   }
 
-  const share = (part: number): number => (total * part) / profileTotal;
-  const inputTokens = Math.min(Math.max(Math.ceil(share(split.inputTokens)), 1), total);
-  const room = total - inputTokens;
-  let cacheReadTokens = Math.min(
-    Math.max(Math.round(share(split.cacheReadTokens)), split.cacheReadTokens > 0 ? 1 : 0),
-    room,
+  // This turn's new input first: it is never free, and Anthropic never reports 0 for it.
+  const inputTokens = Math.min(
+    Math.max(Math.ceil((total * split.inputTokens) / profileTotal), 1),
+    total,
   );
-  let cacheWriteTokens = room - cacheReadTokens;
-  // Keep the zero / non-zero pattern: a write the snapshot has must not round away to nothing.
-  if (split.cacheWriteTokens > 0 && cacheWriteTokens === 0 && cacheReadTokens > 1) {
-    cacheReadTokens -= 1;
-    cacheWriteTokens = 1;
+  const room = total - inputTokens;
+  // The rest is split between read and write *within itself*, never against `profileTotal`:
+  // the rounding residue then lands on a field the snapshot already has, instead of conjuring a
+  // write onto a request that read everything (which `message_start` and `message_delta` would
+  // disagree about once the two totals differ).
+  let cacheReadTokens: number;
+  if (split.cacheReadTokens === 0) cacheReadTokens = 0;
+  else if (split.cacheWriteTokens === 0) cacheReadTokens = room;
+  else {
+    const cached = split.cacheReadTokens + split.cacheWriteTokens;
+    cacheReadTokens = Math.min(
+      Math.max(Math.round((room * split.cacheReadTokens) / cached), 1),
+      Math.max(room - 1, 0),
+    );
   }
+  const cacheWriteTokens = room - cacheReadTokens;
 
   const byTtl = snapshot.writeByTtl;
   const writeTotal = byTtl.ephemeral5m + byTtl.ephemeral1h;

@@ -8,6 +8,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Event, KiroMeteringData } from '../kiro/model/events/base.js';
 import {
   estimatedPromptSplit,
+  type LocalPromptSplit,
   localPromptSplit,
   resolveOutputTokens,
 } from '../kiro/prompt-cache.js';
@@ -16,6 +17,7 @@ import { getLogger } from '../shared/logger.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteFirstToken, noteRequestLog } from '../shared/request-log.js';
 import { countUpstreamTokens, hiddenReasoningTokens, TokenTally } from '../token.js';
+import { type CacheSimUsage, requestCacheSim, scaleCacheSimSplit } from './cache-sim/meter.js';
 import { clientModelHasEncryptedReasoning, mapModel, resolveContextUsage } from './converter.js';
 import {
   type LegacyThinkingBoundaryReason,
@@ -44,6 +46,12 @@ export interface ClaudeUsagePayload {
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
   output_tokens: number;
+  /**
+   * Cache writes by TTL, as Anthropic reports them. Only present while the downstream cache
+   * simulation is on (`claude/cache-sim/meter.ts`): the gateway's own accounting cannot tell
+   * the two TTLs apart, and the field never appeared on this wire before.
+   */
+  cache_creation?: { ephemeral_5m_input_tokens: number; ephemeral_1h_input_tokens: number };
   // Plugins are free to inject namespaced extension fields (e.g. `kiro_metering`,
   // `kiro_derived`). Core never references these by name.
   [key: string]: unknown;
@@ -107,6 +115,28 @@ export function mergeUsageExtensions(
 }
 
 /**
+ * 下游模拟缓存落到 wire 上的那组数(`claude/cache-sim/meter.ts`),或 undefined = 本请求
+ * 不模拟(开关关闭,或 profile 返回 skip)。
+ *
+ * **总量沿用网关自己的记账,模拟只决定比例**:`split` 有值时三项之和就是网关认定的 prompt
+ * 总量(收尾用 `localPromptSplit`、首帧用 `estimatedPromptSplit`);没有值时网关整段算
+ * input,总量就是 `fallbackTotal`。模拟按同一总量重新分配,所以 input + 写入 + 读取与
+ * 不模拟时逐 token 相等,只是分到三个字段的比例不同。模拟与精确记账互不读写:精确数照旧
+ * 进请求日志算成本,模拟数只给下游计费看。
+ */
+function simulatedUsage(
+  split: LocalPromptSplit | undefined,
+  fallbackTotal: number,
+): CacheSimUsage | undefined {
+  const snapshot = requestCacheSim();
+  if (snapshot === undefined) return undefined;
+  const total = split
+    ? split.inputTokens + split.cacheReadTokens + split.cacheWriteTokens
+    : fallbackTotal;
+  return scaleCacheSimSplit(snapshot, total);
+}
+
+/**
  * Build the wire payload. Core writes the standard Anthropic fields based on
  * the metering raw data (if any) and the host's own counts, then merges
  * plugin-injected extensions and standard-field overrides on top.
@@ -120,19 +150,50 @@ export function buildClaudeUsagePayload(args: {
   const overrides = hookEvent.getOverrides();
 
   const local = localPromptSplit(hookEvent);
+  // 下游模拟缓存(claude/cache-sim):比例用模拟值,总量仍是网关自己的记账,所以
+  // input + 写入 + 读取 恒等于本次 prompt。优先级 = plugin 覆写 > 模拟值 > 精确记账。
+  const simulated = simulatedUsage(local, inputTokens);
 
   const payload: ClaudeUsagePayload = {
-    input_tokens: overrides.get('input_tokens') ?? local?.inputTokens ?? inputTokens,
+    input_tokens:
+      overrides.get('input_tokens') ?? simulated?.inputTokens ?? local?.inputTokens ?? inputTokens,
     output_tokens: overrides.get('output_tokens') ?? outputTokens,
     cache_creation_input_tokens:
-      overrides.get('cache_creation_input_tokens') ?? local?.cacheWriteTokens ?? 0,
+      overrides.get('cache_creation_input_tokens') ??
+      simulated?.cacheWriteTokens ??
+      local?.cacheWriteTokens ??
+      0,
     cache_read_input_tokens:
-      overrides.get('cache_read_input_tokens') ?? local?.cacheReadTokens ?? 0,
+      overrides.get('cache_read_input_tokens') ??
+      simulated?.cacheReadTokens ??
+      local?.cacheReadTokens ??
+      0,
   };
+  // Anthropic 的 usage 形状:写入按断点声明的 TTL 分两档(下游对 1h 写入按更高价收)。
+  // 只有模拟开着时才有这个字段;精确记账分不出 TTL,而模拟关闭时 wire 必须逐字节照旧。
+  if (simulated) {
+    payload.cache_creation = {
+      ephemeral_5m_input_tokens: simulated.cacheCreation.ephemeral5m,
+      ephemeral_1h_input_tokens: simulated.cacheCreation.ephemeral1h,
+    };
+  }
 
   // 标准字段 override 保留——改的是标准字段值、不新增泄漏后端身份的 `kiro_*` 键。
   // 扩展合并 + stripPluginUsage 剥离裁决见 resolvePluginUsageExtensions / mergeUsageExtensions。
   mergeUsageExtensions(payload, resolvePluginUsageExtensions(hookEvent));
+
+  // 请求日志的 `billed_*` 四列 = wire 上实际发出的数,不管它是模拟值、插件覆写还是精确
+  // 记账;原有四列仍是精确数(`requestLogUsage`),两者相减就是毛利。这里是 Claude 两条
+  // 路径(流式 message_delta + 非流式)唯一的 wire usage 产出点,模拟开关的状态不影响
+  // 是否记录,故记在这里而不是 usage-finish hook 里。
+  noteRequestLog({
+    billed: {
+      inputTokens: payload.input_tokens,
+      outputTokens: payload.output_tokens,
+      cacheReadTokens: payload.cache_read_input_tokens ?? 0,
+      cacheWriteTokens: payload.cache_creation_input_tokens ?? 0,
+    },
+  });
 
   return payload;
 }
@@ -1018,6 +1079,11 @@ export class StreamContext {
   /** Create message_start event data */
   createMessageStartEvent(): Record<string, unknown> {
     const split = estimatedPromptSplit(this.inputTokens);
+    // 模拟缓存:这里还没有 credits,总量用「精确 prompt 或请求侧估算」(estimatedPromptSplit
+    // 的三项之和就是它),比例按本请求冻结的快照。★ 为 0 的字段位置必须和收尾的
+    // message_delta 一致:Claude Code 会用 message_start 的值顶掉 message_delta 里的 0
+    // (踩坑「上游 prompt 缓存与本地记账」)。两处同走 scaleCacheSimSplit,故天然一致。
+    const simulated = simulatedUsage(split, this.inputTokens);
     return {
       type: 'message_start',
       message: {
@@ -1028,17 +1094,28 @@ export class StreamContext {
         model: this.model,
         stop_reason: null,
         stop_sequence: null,
-        usage: split
+        usage: simulated
           ? {
-              input_tokens: split.inputTokens,
-              cache_creation_input_tokens: split.cacheWriteTokens,
-              cache_read_input_tokens: split.cacheReadTokens,
+              input_tokens: simulated.inputTokens,
+              cache_creation_input_tokens: simulated.cacheWriteTokens,
+              cache_read_input_tokens: simulated.cacheReadTokens,
+              cache_creation: {
+                ephemeral_5m_input_tokens: simulated.cacheCreation.ephemeral5m,
+                ephemeral_1h_input_tokens: simulated.cacheCreation.ephemeral1h,
+              },
               output_tokens: 1,
             }
-          : {
-              input_tokens: this.inputTokens,
-              output_tokens: 1,
-            },
+          : split
+            ? {
+                input_tokens: split.inputTokens,
+                cache_creation_input_tokens: split.cacheWriteTokens,
+                cache_read_input_tokens: split.cacheReadTokens,
+                output_tokens: 1,
+              }
+            : {
+                input_tokens: this.inputTokens,
+                output_tokens: 1,
+              },
       },
     };
   }
