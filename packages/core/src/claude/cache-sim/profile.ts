@@ -30,9 +30,12 @@
  *
  * `breakpoints` are the positions a successful request may write, ascending:
  *   1. the request's markers, validated by `protocol.ts`; an invalid set skips the request;
- *   2. n-1: a breakpoint on the last message that has blocks moves to the last position before
+ *   2. n-1: a breakpoint on the last message with content moves to the last position before
  *      that message, so this turn's new input stays `input`; when no earlier message has blocks
- *      it is dropped;
+ *      it is dropped. "With content" (`hasPromptContent`): a `role: "system"` message needs
+ *      non-empty text, the converter's rule for dropping one (`systemMessageText`); any other
+ *      message needs a block that is not an empty text block. So a trailing `content: ''`,
+ *      `[]` or `[{type:'text',text:''}]` never shields this turn's input;
  *   3. merged per position, the longer TTL winning;
  *   4. dropped where the cumulative tokens are below the model's minimum.
  * Lookups (`findCacheHit`) walk back from the same positions, so a read never reaches into the
@@ -49,7 +52,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { imagePatches, imageSize, pythonJson } from '../../kiro/prompt-tokens.js';
 import { hiddenReasoningTokens } from '../../token.js';
 import { claudeContentTokens } from '../../tokenizer/claude/index.js';
-import { mapModel } from '../converter.js';
+import { mapModel, systemMessageText } from '../converter.js';
 import {
   BILLING_HEADER_PREFIX,
   type BreakpointRejection,
@@ -183,6 +186,13 @@ function blockMarkers(block: Json): MarkerScan {
   const own = ownMarker(block, false);
   if (!own.ok) return own;
   return { ok: true, markers: [...markers, ...own.markers] };
+}
+
+/** Whether a (validated) message adds anything to the prompt; rule in the header, n-1. */
+function hasPromptContent(message: Json): boolean {
+  if (message.role === 'system') return systemMessageText(message.content) !== '';
+  if (typeof message.content === 'string') return message.content !== '';
+  return (message.content as Json[]).some((block) => block.type !== 'text' || block.text !== '');
 }
 
 function containsImage(block: Json): boolean {
@@ -451,12 +461,13 @@ function buildProfile(body: unknown): CacheSimPlan {
   });
 
   const minimum = minCacheableTokens(model);
-  // The last message with content: a trailing message without blocks (an effort-only
-  // `role: "system"` message) adds nothing to the prompt and must not shield this turn's input.
-  const lastMessage = positions.findLast((p) => p.kind === 'block')?.messageIndex;
-  const firstOfLast = positions.findIndex(
-    (p) => p.kind === 'block' && p.messageIndex === lastMessage,
-  );
+  // The last message with content: a trailing empty one (an effort-only `role: "system"`
+  // message, `content: ''`) adds nothing to the prompt and must not shield this turn's input.
+  const lastMessage = (body.messages as Json[]).findLastIndex(hasPromptContent);
+  const firstOfLast =
+    lastMessage < 0
+      ? -1
+      : positions.findIndex((p) => p.kind === 'block' && p.messageIndex === lastMessage);
   const merged = new Map<number, CacheTtl>();
   for (const breakpoint of resolution.breakpoints) {
     let position = breakpoint.position;

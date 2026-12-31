@@ -285,6 +285,21 @@ describe('验收 4:断点落在最后一条消息上 → 降到 n-1;只有一条
     const one = [{ role: 'user', content: [text(LONG, marker())] }, effortOnly];
     expect(profileOf(body(one)).breakpoints).toEqual([]);
   });
+
+  it.each<[string, unknown]>([
+    ["content: ''", ''],
+    ["[{type:'text',text:''}]", [text('')]],
+    ['[]', []],
+  ])('末尾 system 消息是 %s(converter 会丢掉):n-1 落在上一条有内容的消息上', (_name, content) => {
+    const profile = profileOf(body([...threeTurns(marker()), { role: 'system', content }]));
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 1), ttl: '5m' }]);
+    expect(cacheSplit(profile, undefined).inputTokens).toBeGreaterThan(0);
+  });
+
+  it('末尾 system 消息只有空白字符:converter 照样保留,算有内容', () => {
+    const profile = profileOf(body([...threeTurns(marker()), { role: 'system', content: ' ' }]));
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 2), ttl: '5m' }]);
+  });
 });
 
 describe('验收 5:不合法的断点组合 → 不模拟,不抛错', () => {
