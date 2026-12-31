@@ -456,6 +456,20 @@ describe('request audit: what the handler sees', () => {
   });
 });
 
+describe('request audit: a plugin message that is far too long', () => {
+  it('is cut to 500 characters on the wire and in the request log', async () => {
+    const huge = 'x'.repeat(1_000_000);
+    const h = await build(() => ({ action: 'reject', status: 400, message: huge, label: LABEL }));
+    const res = await post(h, '/claude/v1/messages', ENDPOINTS[0]!.body(true), 'big00001');
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as { error: { message: string } };
+    expect(body.error.message).toBe('x'.repeat(500));
+    expect(res.payload.length).toBeLessThan(1_000);
+    await vi.waitFor(() => expect(h.drafts).toHaveLength(1));
+    expect(h.drafts[0]!.errorMessage).toBe('x'.repeat(500));
+  });
+});
+
 describe('request audit: a handler that never answers', () => {
   it('times out and the request goes upstream as if allowed, with one warn line', async () => {
     vi.spyOn(logger, 'child').mockReturnValue(logger as never);

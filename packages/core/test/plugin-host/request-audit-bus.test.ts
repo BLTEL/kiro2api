@@ -202,6 +202,18 @@ describe('HookBus.runRequestAudit', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('a long message is cut to 500 characters', async () => {
+    const bus = new HookBus();
+    bus.registerRequestAudit('p', () => ({
+      action: 'reject',
+      status: 400,
+      message: 'x'.repeat(1_000_000),
+      label: 'long',
+    }));
+    const outcome = await bus.runRequestAudit(() => EVENT);
+    expect(outcome?.rejection?.message).toBe('x'.repeat(500));
+  });
+
   it('a reject without a usable message gets the neutral default; labels are cut to 64 characters', async () => {
     const bus = new HookBus();
     bus.registerRequestAudit(

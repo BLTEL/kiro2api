@@ -41,6 +41,13 @@ export const REQUEST_AUDIT_TIMEOUT_MS = 10_000;
 /** Label recorded for a handler that did not answer within the timeout (it counts as allow). */
 export const REQUEST_AUDIT_TIMEOUT_LABEL = 'hook_timeout';
 
+/**
+ * Longest message a rejecting plugin can put on the wire. It is sent verbatim, so an
+ * unbounded one would let a plugin ship megabytes to the client (and into the admin
+ * request log) on every refusal.
+ */
+const MAX_MESSAGE_LENGTH = 500;
+
 const MAX_LABEL_LENGTH = 64;
 const MAX_AUDIT_VALUE_LENGTH = 200;
 
@@ -88,7 +95,7 @@ export function normalizeRejection(
 ): RequestAuditRejection {
   const message =
     typeof decision.message === 'string' && decision.message.trim() !== ''
-      ? decision.message
+      ? decision.message.slice(0, MAX_MESSAGE_LENGTH)
       : REQUEST_AUDIT_DEFAULT_MESSAGE;
   return {
     plugin,
