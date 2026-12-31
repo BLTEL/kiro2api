@@ -69,6 +69,101 @@ describe('parseImport', () => {
     expect(errors[1]).toMatch(/clientSecret/);
   });
 
+  it('reads idc, builder-id and iam in any spelling as one kind', () => {
+    const methods = ['idc', 'IdC', 'builder-id', 'BuilderId', 'builder_id', 'iam', 'IAM'];
+    const { accounts, errors } = parseImport(
+      JSON.stringify(
+        methods.map((authMethod, i) => ({
+          refreshToken: `r${i}`,
+          clientId: 'c',
+          clientSecret: 's',
+          authMethod,
+        })),
+      ),
+    );
+    expect(errors).toEqual([]);
+    expect(accounts).toHaveLength(methods.length);
+  });
+
+  it('rejects external identity provider (Entra ID / Okta) credentials with a clear error', () => {
+    const reg = { clientId: 'c', clientSecret: 's' };
+    const { accounts, errors } = parseImport(
+      JSON.stringify([
+        { refreshToken: 'r1', ...reg, authMethod: 'external_idp' },
+        { refreshToken: 'r2', clientId: 'c', authMethod: 'Okta' },
+        { refreshToken: 'r3', authMethod: 'EntraID' },
+        { refreshToken: 'r4', ...reg, tokenEndpoint: 'https://idp.example.com/oauth2/token' },
+        // Host checked as a parsed URL, not as a substring.
+        {
+          refreshToken: 'r5',
+          ...reg,
+          authMethod: 'idc',
+          tokenEndpoint: 'https://oidc.us-east-1.amazonaws.com.idp.example.com/token',
+        },
+        {
+          refreshToken: 'r6',
+          ...reg,
+          tokenEndpoint: 'https://idp.example.com/oidc.us-east-1.amazonaws.com/token',
+        },
+        { refreshToken: 'r7', ...reg, tokenEndpoint: 'not a url' },
+      ]),
+    );
+    expect(accounts).toEqual([]);
+    expect(errors).toHaveLength(7);
+    for (const e of errors) {
+      expect(e).toMatch(/external identity provider .* not supported/);
+      expect(e).not.toContain('idp.example.com');
+    }
+  });
+
+  it('takes OIDC credentials naming an AWS token endpoint or the IdP behind Identity Center', () => {
+    const { accounts, errors } = parseImport(
+      JSON.stringify([
+        {
+          refreshToken: 'r1',
+          clientId: 'c',
+          clientSecret: 's',
+          tokenEndpoint: 'https://oidc.us-east-1.amazonaws.com/token',
+        },
+        {
+          refresh_token: 'r2',
+          client_id: 'c',
+          client_secret: 's',
+          token_endpoint: 'https://oidc.eu-central-1.amazonaws.com/token',
+        },
+        // Identity Center with Okta / Entra as its identity source is a normal setup.
+        {
+          refreshToken: 'r3',
+          clientId: 'c',
+          clientSecret: 's',
+          authMethod: 'IdC',
+          provider: 'Okta',
+        },
+        {
+          refreshToken: 'r4',
+          clientId: 'c',
+          clientSecret: 's',
+          authMethod: 'IdC',
+          provider: 'External',
+        },
+        { refreshToken: 'r5', clientId: 'c', clientSecret: 's', provider: 'EntraID' },
+      ]),
+    );
+    expect(errors).toEqual([]);
+    expect(accounts.map((a) => a.credentials.refreshToken)).toEqual(['r1', 'r2', 'r3', 'r4', 'r5']);
+  });
+
+  it('takes an authMethod it does not know like idc, client registration still required', () => {
+    const { accounts, errors } = parseImport(
+      JSON.stringify([
+        { refreshToken: 'r1', clientId: 'c', clientSecret: 's', authMethod: 'IdentityCenter' },
+        { refreshToken: 'r2', clientId: 'c', authMethod: 'IdentityCenter' },
+      ]),
+    );
+    expect(accounts.map((a) => a.credentials.refreshToken)).toEqual(['r1']);
+    expect(errors).toEqual([expect.stringMatching(/entry 2: missing clientId \/ clientSecret/)]);
+  });
+
   it('reports invalid JSON and text without a refresh token', () => {
     expect(() => parseImport('not json')).toThrow(/not valid JSON/);
     expect(parseImport('{"clientId":"c"}').errors[0]).toMatch(/refreshToken/);

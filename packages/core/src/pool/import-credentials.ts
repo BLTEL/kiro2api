@@ -14,8 +14,18 @@
  *   `<clientIdHash>.json` registration file.
  *
  * A registration-only object (client id/secret, no refresh token) is merged
- * into the token objects that lack one. Social logins (GitHub / Google) use a
- * different refresh service and are rejected.
+ * into the token objects that lack one.
+ *
+ * Rejected with an error naming the reason: social logins (GitHub / Google, a
+ * different refresh service) and external identity providers (Entra ID / Okta:
+ * the refresh would send the refresh token to an address taken from the
+ * credential). An external one is told by its `authMethod`, or by a
+ * `tokenEndpoint` whose host is not AWS SSO OIDC; never by `provider`, since
+ * Identity Center may use Okta / Entra as its identity source. Everything else
+ * is one kind, an AWS SSO OIDC credential (Builder
+ * ID, IAM Identity Center) refreshed with clientId / clientSecret: `authMethod`
+ * absent, `idc` / `builder-id` / `iam` in any spelling, or a value not known
+ * here (other exporters may spell it their own way).
  */
 
 import type { KiroCredentials } from '../kiro/model/credentials.js';
@@ -52,11 +62,16 @@ export function parseImport(text: string, name?: string): ParsedImport {
       ? { ...reg, ...t, clientId: reg.clientId, clientSecret: reg.clientSecret }
       : t;
 
-    const authMethod = (str(merged.authMethod) ?? '').toLowerCase();
-    const provider = (str(merged.provider) ?? '').toLowerCase();
-    if (authMethod === 'social' || provider === 'google' || provider === 'github') {
+    const kind = credentialKind(merged);
+    if (kind === 'social') {
       errors.push(
         `${label}: social login (GitHub / Google) accounts are not supported; use Builder ID or IAM Identity Center`,
+      );
+      return;
+    }
+    if (kind === 'external-idp') {
+      errors.push(
+        `${label}: external identity provider (Entra ID / Okta) accounts are not supported; use Builder ID or IAM Identity Center`,
       );
       return;
     }
@@ -90,6 +105,47 @@ export function parseImport(text: string, name?: string): ParsedImport {
     });
   });
   return { accounts, errors };
+}
+
+const SOCIAL_PROVIDERS = new Set(['google', 'github']);
+/** `authMethod` labels of an enterprise identity provider signed in to directly. */
+const EXTERNAL_IDP_METHODS = new Set([
+  'external',
+  'externalidp',
+  'entra',
+  'entraid',
+  'azuread',
+  'okta',
+]);
+
+type CredentialKind = 'oidc' | 'social' | 'external-idp';
+
+/** Host of the AWS SSO OIDC token service of a region. */
+const AWS_OIDC_HOST = /^oidc\.[a-z]{2}(?:-gov)?-[a-z]+-\d\.amazonaws\.com$/;
+
+function credentialKind(f: Flat): CredentialKind {
+  const method = canonical(f.authMethod);
+  if (method === 'social' || SOCIAL_PROVIDERS.has(canonical(f.provider))) return 'social';
+  // `provider` does not count here: Identity Center may sit on Okta / Entra as identity source.
+  if (EXTERNAL_IDP_METHODS.has(method)) return 'external-idp';
+  const endpoint = str(f.tokenEndpoint);
+  if (endpoint && !isAwsOidcEndpoint(endpoint)) return 'external-idp';
+  // idc / builder-id / iam, none, or one not known here: clientId / clientSecret decide.
+  return 'oidc';
+}
+
+/** Whether a token endpoint is AWS SSO OIDC, judged by the host of the parsed URL. */
+function isAwsOidcEndpoint(endpoint: string): boolean {
+  try {
+    return AWS_OIDC_HOST.test(new URL(endpoint).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Lower case without separators, so `builder-id`, `builder_id` and `BuilderId` read the same. */
+function canonical(v: unknown): string {
+  return (str(v) ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function parseJsonValues(text: string): unknown[] {
