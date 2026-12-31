@@ -1829,7 +1829,7 @@ function buildHistory(
 // ============================================================================
 
 /** Extract plain text from a `system`-role message's content (string or text blocks). */
-function systemMessageText(content: unknown): string {
+export function systemMessageText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     const parts: string[] = [];

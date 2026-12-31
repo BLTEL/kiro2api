@@ -14,11 +14,16 @@
  * - Any content block may carry a marker, blocks nested in a `tool_result`'s content included.
  *   A nested marker counts toward the limit and is validated like any other; it sits at the
  *   position of its `tool_result`, after the markers nested before it and before the
- *   `tool_result`'s own.
+ *   `tool_result`'s own. Where it sits is inferred; the docs do not say.
+ * - A system block holding only Claude Code's billing line has no position (`profile.ts`), but a
+ *   marker on it is validated and counted like any other and sits at the position right before
+ *   it; with no position before it, it is counted and never written. Inferred; the docs do not
+ *   say.
  * - At most {@link MAX_CACHE_BREAKPOINTS} breakpoints. The top-level `cache_control` (automatic
  *   caching) lands on the last block that can carry a marker and takes one slot. When that block
  *   already has an explicit marker of its own with the same TTL, the top-level one is a no-op; a
- *   different TTL there is rejected. A marker nested in that block is not its own marker.
+ *   different TTL there is rejected. Only the block's own marker merges with it, not one nested
+ *   in it or moved onto its position.
  * - Longer TTLs come first: in prompt order, no 1h breakpoint after a 5m one.
  * - Thinking, redacted thinking and empty text blocks cannot carry a marker.
  * - Each breakpoint walks back at most {@link CACHE_LOOKBACK_POSITIONS} positions to find an
@@ -96,9 +101,13 @@ export interface CacheBreakpoint {
   readonly ttl: CacheTtl;
 }
 
-/** A marker as the request wrote it. `inner`: on a block nested in the `tool_result` there. */
+/**
+ * A marker as the request wrote it. `own`: carried by the block at `position` itself, not nested
+ * in that `tool_result` nor moved there from a billing-only system block. `position` -1: before
+ * every position (counted and validated, never written).
+ */
 export interface RequestMarker extends CacheBreakpoint {
-  readonly inner: boolean;
+  readonly own: boolean;
 }
 
 export type BreakpointRejection = 'too_many_breakpoints' | 'ttl_order' | 'ttl_conflict';
@@ -120,7 +129,7 @@ export function resolveBreakpoints(
 ): BreakpointResolution {
   let all: CacheBreakpoint[] = explicit.map(({ position, ttl }) => ({ position, ttl }));
   if (automatic !== undefined) {
-    const own = explicit.find((m) => m.position === automatic.position && !m.inner);
+    const own = explicit.find((m) => m.position === automatic.position && m.own);
     if (own === undefined) {
       // Stable sort: after any nested markers at the same position.
       all = [...all, automatic].sort((a, b) => a.position - b.position);

@@ -11,7 +11,8 @@
  * Positions, in prompt order (Anthropic renders tools → system → messages):
  *   tool      one per tool definition
  *   system    one per system block (a string is one block). A leading `x-anthropic-billing-header:`
- *             line is left out; a block holding only that line adds no position
+ *             line is left out; a block holding only that line adds no position, and a marker on
+ *             it moves to the position before it (`protocol.ts`; inferred, the docs do not say)
  *   context   one: `thinking`, `output_config.effort`, `tool_choice`, whether any image is
  *             present. After tools and system, so changing it keeps their hashes and changes every
  *             message position (Anthropic's invalidation tiers). 0 tokens.
@@ -30,9 +31,12 @@
  *
  * `breakpoints` are the positions a successful request may write, ascending:
  *   1. the request's markers, validated by `protocol.ts`; an invalid set skips the request;
- *   2. n-1: a breakpoint on the last message that has blocks moves to the last position before
+ *   2. n-1: a breakpoint on the last message with content moves to the last position before
  *      that message, so this turn's new input stays `input`; when no earlier message has blocks
- *      it is dropped;
+ *      it is dropped. "With content" (`hasPromptContent`): a `role: "system"` message needs
+ *      non-empty text, the converter's rule for dropping one (`systemMessageText`); any other
+ *      message needs a block that is not an empty text block. So a trailing `content: ''`,
+ *      `[]` or `[{type:'text',text:''}]` never shields this turn's input;
  *   3. merged per position, the longer TTL winning;
  *   4. dropped where the cumulative tokens are below the model's minimum.
  * Lookups (`findCacheHit`) walk back from the same positions, so a read never reaches into the
@@ -49,7 +53,7 @@ import { createHash, type Hash } from 'node:crypto';
 import { imagePatches, imageSize, pythonJson } from '../../kiro/prompt-tokens.js';
 import { hiddenReasoningTokens } from '../../token.js';
 import { claudeContentTokens } from '../../tokenizer/claude/index.js';
-import { mapModel } from '../converter.js';
+import { mapModel, systemMessageText } from '../converter.js';
 import {
   BILLING_HEADER_PREFIX,
   type BreakpointRejection,
@@ -136,10 +140,10 @@ function isRecord(value: unknown): value is Json {
 // Segments: what each position hashes and counts
 // ---------------------------------------------------------------------------
 
-/** A marker on a segment; `inner` when it sits on a block nested in a `tool_result`. */
+/** A marker on a segment; `own` when the segment's block itself carries it (see `RequestMarker`). */
 interface SegmentMarker {
   readonly ttl: CacheTtl;
-  readonly inner: boolean;
+  readonly own: boolean;
 }
 
 interface Segment {
@@ -147,7 +151,10 @@ interface Segment {
   readonly messageIndex: number | undefined;
   /** Hashed (sorted-key JSON); never carries `cache_control`. */
   readonly signature: Json;
-  /** In prompt order: markers nested in a `tool_result` first, then the block's own. */
+  /**
+   * In prompt order: markers nested in a `tool_result` first, then the block's own, then those
+   * moved here from billing-only system blocks right after it.
+   */
   readonly markers: readonly SegmentMarker[];
   /** Whether the top-level marker may land here. */
   readonly canCarry: boolean;
@@ -157,13 +164,13 @@ type MarkerScan =
   | { readonly ok: true; readonly markers: readonly SegmentMarker[] }
   | { readonly ok: false; readonly reason: CacheSimSkipReason };
 
-/** One block's marker, validated. */
-function ownMarker(block: Json, inner: boolean): MarkerScan {
+/** One block's marker, validated; `own` as in {@link SegmentMarker}. */
+function blockOwnMarker(block: Json, own: boolean): MarkerScan {
   const parsed = parseCacheControl(block.cache_control);
   if (parsed.kind === 'invalid') return { ok: false, reason: 'invalid_cache_control' };
   if (parsed.kind === 'none') return { ok: true, markers: [] };
   if (!canCarryMarker(block)) return { ok: false, reason: 'uncacheable_block' };
-  return { ok: true, markers: [{ ttl: parsed.ttl, inner }] };
+  return { ok: true, markers: [{ ttl: parsed.ttl, own }] };
 }
 
 /**
@@ -175,14 +182,21 @@ function blockMarkers(block: Json): MarkerScan {
   if (block.type === 'tool_result' && Array.isArray(block.content)) {
     for (const part of block.content) {
       if (!isRecord(part)) continue;
-      const scan = ownMarker(part, true);
+      const scan = blockOwnMarker(part, false);
       if (!scan.ok) return scan;
       markers.push(...scan.markers);
     }
   }
-  const own = ownMarker(block, false);
+  const own = blockOwnMarker(block, true);
   if (!own.ok) return own;
   return { ok: true, markers: [...markers, ...own.markers] };
+}
+
+/** Whether a (validated) message adds anything to the prompt; rule in the header, n-1. */
+function hasPromptContent(message: Json): boolean {
+  if (message.role === 'system') return systemMessageText(message.content) !== '';
+  if (typeof message.content === 'string') return message.content !== '';
+  return (message.content as Json[]).some((block) => block.type !== 'text' || block.text !== '');
 }
 
 function containsImage(block: Json): boolean {
@@ -194,14 +208,21 @@ function containsImage(block: Json): boolean {
   );
 }
 
-function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
+interface CollectedSegments {
+  readonly segments: readonly Segment[];
+  /** Markers with no position before them (billing-only system blocks first in the prompt). */
+  readonly leading: readonly SegmentMarker[];
+}
+
+function collectSegments(body: Json): CollectedSegments | CacheSimSkipReason {
   const segments: Segment[] = [];
+  const leading: SegmentMarker[] = [];
 
   const tools = body.tools ?? [];
   if (!Array.isArray(tools)) return 'invalid_body';
   for (const tool of tools) {
     if (!isRecord(tool)) return 'invalid_body';
-    const scan = ownMarker(tool, false);
+    const scan = blockOwnMarker(tool, true);
     if (!scan.ok) return scan.reason;
     segments.push({
       kind: 'tool',
@@ -224,11 +245,22 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
     if (typeof raw.text === 'string' && raw.text.startsWith(BILLING_HEADER_PREFIX)) {
       // Drop the billing line only; a block holding nothing else adds no position.
       const newline = raw.text.indexOf('\n');
-      if (newline < 0) continue;
-      block = { ...raw, text: raw.text.slice(newline + 1) };
-      if (block.text === '') continue;
+      const rest = newline < 0 ? '' : raw.text.slice(newline + 1);
+      if (rest === '') {
+        // Its marker still counts (header, inferred): validated here, moved to the position
+        // before it, or with none there kept as leading (counted, never written).
+        const scan = blockOwnMarker(raw, true);
+        if (!scan.ok) return scan.reason;
+        const moved = scan.markers.map(({ ttl }) => ({ ttl, own: false }));
+        const previous = segments.at(-1);
+        if (previous === undefined) leading.push(...moved);
+        else
+          segments[segments.length - 1] = { ...previous, markers: [...previous.markers, ...moved] };
+        continue;
+      }
+      block = { ...raw, text: rest };
     }
-    const scan = ownMarker(block, false);
+    const scan = blockOwnMarker(block, true);
     if (!scan.ok) return scan.reason;
     segments.push({
       kind: 'system',
@@ -281,7 +313,7 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
     markers: [],
     canCarry: false,
   });
-  return [...segments, ...blocks];
+  return { segments: [...segments, ...blocks], leading };
 }
 
 // ---------------------------------------------------------------------------
@@ -409,14 +441,18 @@ function buildProfile(body: unknown): CacheSimPlan {
   const model = mapModel(body.model);
   if (model === undefined || !model.startsWith('claude-')) return skip('unsupported_model');
 
-  const segments = collectSegments(body);
-  if (typeof segments === 'string') return skip(segments);
+  const collected = collectSegments(body);
+  if (typeof collected === 'string') return skip(collected);
+  const { segments, leading } = collected;
   const top = parseCacheControl(body.cache_control);
   if (top.kind === 'invalid') return skip('invalid_cache_control');
 
-  const explicit: RequestMarker[] = segments.flatMap((segment, position) =>
-    segment.markers.map(({ ttl, inner }) => ({ position, ttl, inner })),
-  );
+  const explicit: RequestMarker[] = [
+    ...leading.map(({ ttl, own }) => ({ position: -1, ttl, own })),
+    ...segments.flatMap((segment, position) =>
+      segment.markers.map(({ ttl, own }) => ({ position, ttl, own })),
+    ),
+  ];
   let automatic: CacheBreakpoint | undefined;
   if (top.kind === 'marker') {
     const target = segments.findLastIndex((segment) => segment.canCarry);
@@ -451,12 +487,13 @@ function buildProfile(body: unknown): CacheSimPlan {
   });
 
   const minimum = minCacheableTokens(model);
-  // The last message with content: a trailing message without blocks (an effort-only
-  // `role: "system"` message) adds nothing to the prompt and must not shield this turn's input.
-  const lastMessage = positions.findLast((p) => p.kind === 'block')?.messageIndex;
-  const firstOfLast = positions.findIndex(
-    (p) => p.kind === 'block' && p.messageIndex === lastMessage,
-  );
+  // The last message with content: a trailing empty one (an effort-only `role: "system"`
+  // message, `content: ''`) adds nothing to the prompt and must not shield this turn's input.
+  const lastMessage = (body.messages as Json[]).findLastIndex(hasPromptContent);
+  const firstOfLast =
+    lastMessage < 0
+      ? -1
+      : positions.findIndex((p) => p.kind === 'block' && p.messageIndex === lastMessage);
   const merged = new Map<number, CacheTtl>();
   for (const breakpoint of resolution.breakpoints) {
     let position = breakpoint.position;

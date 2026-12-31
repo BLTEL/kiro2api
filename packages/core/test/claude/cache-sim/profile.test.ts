@@ -285,6 +285,21 @@ describe('验收 4:断点落在最后一条消息上 → 降到 n-1;只有一条
     const one = [{ role: 'user', content: [text(LONG, marker())] }, effortOnly];
     expect(profileOf(body(one)).breakpoints).toEqual([]);
   });
+
+  it.each<[string, unknown]>([
+    ["content: ''", ''],
+    ["[{type:'text',text:''}]", [text('')]],
+    ['[]', []],
+  ])('末尾 system 消息是 %s(converter 会丢掉):n-1 落在上一条有内容的消息上', (_name, content) => {
+    const profile = profileOf(body([...threeTurns(marker()), { role: 'system', content }]));
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 1), ttl: '5m' }]);
+    expect(cacheSplit(profile, undefined).inputTokens).toBeGreaterThan(0);
+  });
+
+  it('末尾 system 消息只有空白字符:converter 照样保留,算有内容', () => {
+    const profile = profileOf(body([...threeTurns(marker()), { role: 'system', content: ' ' }]));
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 2), ttl: '5m' }]);
+  });
 });
 
 describe('验收 5:不合法的断点组合 → 不模拟,不抛错', () => {
@@ -629,6 +644,77 @@ describe('哈希签名', () => {
     ]);
     expect(profile.model).toBe('claude-opus-5.5');
     expect(profile.minCacheableTokens).toBe(512);
+  });
+});
+
+describe('只有计费头的 system 块上的 cache_control:照常校验和计数,落在前面最近的位置', () => {
+  const billing = (cache?: Json) => text('x-anthropic-billing-header: cch=1;', cache);
+  const body = (system: Json[], extra: Json = {}) => ({
+    model: MODEL,
+    max_tokens: 64,
+    system,
+    messages: threeTurns(),
+    ...extra,
+  });
+  const longTool = { ...readTool, description: LONG };
+  const sysMarkers = (n: number, ttl?: '5m' | '1h') =>
+    Array.from({ length: n }, (_, i) => text(`${LONG} ${i}`, marker(ttl)));
+
+  it.each<[string, unknown, string]>([
+    [
+      'ttl 不认识',
+      body([text(LONG), billing({ type: 'ephemeral', ttl: '2h' })]),
+      'invalid_cache_control',
+    ],
+    ['type 不对', body([text(LONG), billing({ type: 'persistent' })]), 'invalid_cache_control'],
+    [
+      '占名额:4 个 system 标记 + 计费头标记',
+      body([...sysMarkers(4), billing(marker())]),
+      'too_many_breakpoints',
+    ],
+    [
+      '参与顺序校验:前面 5m、计费头 1h',
+      body([text(LONG, marker('5m')), billing(marker('1h'))]),
+      'ttl_order',
+    ],
+  ])('%s', (_name, request, reason) => {
+    expect(buildCacheSimProfile(request)).toEqual({ kind: 'skip', reason });
+  });
+
+  it('落在它前面最近的位置上', () => {
+    const profile = profileOf(body([text(LONG), billing(marker('1h'))]));
+    expect(profile.breakpoints).toEqual([{ position: 0, ttl: '1h' }]);
+  });
+
+  it('system 只有这一块时落在最后一个工具上', () => {
+    const profile = profileOf(body([billing(marker())], { tools: [longTool] }));
+    expect(profile.positions[0]?.kind).toBe('tool');
+    expect(profile.breakpoints).toEqual([{ position: 0, ttl: '5m' }]);
+  });
+
+  it('前面没有位置(没有 tools,system 只有这一块):只校验和计数,不写入', () => {
+    expect(profileOf(body([billing(marker())])).breakpoints).toEqual([]);
+    expect(buildCacheSimProfile(body([billing({ type: 'ephemeral', ttl: '2h' })]))).toEqual({
+      kind: 'skip',
+      reason: 'invalid_cache_control',
+    });
+    const fourMore = body([billing(marker('1h'))], {
+      messages: [
+        { role: 'user', content: [text(LONG, marker('1h'))] },
+        { role: 'assistant', content: [text('a', marker('1h')), text('b', marker('1h'))] },
+        { role: 'user', content: [text('c', marker('1h'))] },
+      ],
+    });
+    expect(buildCacheSimProfile(fourMore)).toEqual({
+      kind: 'skip',
+      reason: 'too_many_breakpoints',
+    });
+  });
+
+  it('不改变哈希链:带不带标记,位置和哈希都一样', () => {
+    const plain = profileOf(body([text(LONG), billing()]));
+    const marked = profileOf(body([text(LONG), billing(marker('1h'))]));
+    expect(hashes(marked)).toEqual(hashes(plain));
   });
 });
 
