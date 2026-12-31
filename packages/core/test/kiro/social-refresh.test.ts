@@ -12,9 +12,10 @@
  * this one code path.
  *
  * What is pinned here: the URL and every header, the camelCase body, a rotated refresh token
- * replacing the one we sent, the shared profile ARN as the fallback, and the two failure
- * verdicts that differ (401 or 400 + invalid_grant disables the account for ever, 429 only cools
- * it down). The refresh token itself never reaches a thrown error's message. The upstream body
+ * replacing the one we sent, the shared profile ARN as the fallback, and the failure verdicts
+ * that differ (400 + invalid_grant disables the account for ever; a 401 does so only once the
+ * account has refreshed successfully, before that it only cools down like a 429). The refresh
+ * token itself never reaches a thrown error's message. The upstream body
  * stays out of `KiroHttpError.message` (structured `upstreamBody` only) but is quoted in
  * `RefreshTokenInvalidError`, as on the OIDC path — that message only reaches the admin API.
  */
