@@ -107,12 +107,15 @@ describe('parseImport', () => {
     }
   });
 
-  it('rejects an authMethod it does not know, naming it', () => {
+  it('takes an authMethod it does not know like idc, client registration still required', () => {
     const { accounts, errors } = parseImport(
-      JSON.stringify({ refreshToken: 'r', clientId: 'c', clientSecret: 's', authMethod: 'saml' }),
+      JSON.stringify([
+        { refreshToken: 'r1', clientId: 'c', clientSecret: 's', authMethod: 'IdentityCenter' },
+        { refreshToken: 'r2', clientId: 'c', authMethod: 'IdentityCenter' },
+      ]),
     );
-    expect(accounts).toEqual([]);
-    expect(errors).toEqual([expect.stringMatching(/unsupported authMethod "saml"/)]);
+    expect(accounts.map((a) => a.credentials.refreshToken)).toEqual(['r1']);
+    expect(errors).toEqual([expect.stringMatching(/entry 2: missing clientId \/ clientSecret/)]);
   });
 
   it('reports invalid JSON and text without a refresh token', () => {

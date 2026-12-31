@@ -16,13 +16,13 @@
  * A registration-only object (client id/secret, no refresh token) is merged
  * into the token objects that lack one.
  *
- * Only AWS SSO OIDC credentials (Builder ID, IAM Identity Center) are accepted:
- * `authMethod` absent or any spelling of `idc` / `builder-id` / `iam`, which are
- * one kind (refreshed with clientId / clientSecret). Rejected with an error
- * naming the reason: social logins (GitHub / Google, a different refresh
- * service), external identity providers (Entra ID / Okta: the refresh would
- * send the refresh token to an address taken from the credential), and any
- * other `authMethod`.
+ * Rejected with an error naming the reason: social logins (GitHub / Google, a
+ * different refresh service) and external identity providers (Entra ID / Okta:
+ * the refresh would send the refresh token to an address taken from the
+ * credential). Everything else is one kind, an AWS SSO OIDC credential (Builder
+ * ID, IAM Identity Center) refreshed with clientId / clientSecret: `authMethod`
+ * absent, `idc` / `builder-id` / `iam` in any spelling, or a value not known
+ * here (other exporters may spell it their own way).
  */
 
 import type { KiroCredentials } from '../kiro/model/credentials.js';
@@ -72,13 +72,6 @@ export function parseImport(text: string, name?: string): ParsedImport {
       );
       return;
     }
-    if (kind === 'unsupported') {
-      const method = JSON.stringify((str(merged.authMethod) ?? '').slice(0, 32));
-      errors.push(
-        `${label}: unsupported authMethod ${method}; expected idc / builder-id / iam (Builder ID or IAM Identity Center)`,
-      );
-      return;
-    }
     const clientId = str(merged.clientId);
     const clientSecret = str(merged.clientSecret);
     if (!clientId || !clientSecret) {
@@ -111,8 +104,6 @@ export function parseImport(text: string, name?: string): ParsedImport {
   return { accounts, errors };
 }
 
-/** `authMethod` spellings of one kind: an AWS SSO OIDC device registration. */
-const OIDC_AUTH_METHODS = new Set(['idc', 'builderid', 'iam']);
 const SOCIAL_PROVIDERS = new Set(['google', 'github']);
 /** `authMethod` / `provider` labels of an enterprise identity provider signed in to directly. */
 const EXTERNAL_IDP_LABELS = new Set([
@@ -124,7 +115,7 @@ const EXTERNAL_IDP_LABELS = new Set([
   'okta',
 ]);
 
-type CredentialKind = 'oidc' | 'social' | 'external-idp' | 'unsupported';
+type CredentialKind = 'oidc' | 'social' | 'external-idp';
 
 function credentialKind(f: Flat): CredentialKind {
   const method = canonical(f.authMethod);
@@ -133,7 +124,8 @@ function credentialKind(f: Flat): CredentialKind {
   if (EXTERNAL_IDP_LABELS.has(method) || EXTERNAL_IDP_LABELS.has(provider)) return 'external-idp';
   // A token endpoint of its own: not refreshable at the AWS OIDC endpoint of a region.
   if (str(f.tokenEndpoint)) return 'external-idp';
-  return method === '' || OIDC_AUTH_METHODS.has(method) ? 'oidc' : 'unsupported';
+  // idc / builder-id / iam, none, or one not known here: clientId / clientSecret decide.
+  return 'oidc';
 }
 
 /** Lower case without separators, so `builder-id`, `builder_id` and `BuilderId` read the same. */
