@@ -14,8 +14,15 @@
  *   `<clientIdHash>.json` registration file.
  *
  * A registration-only object (client id/secret, no refresh token) is merged
- * into the token objects that lack one. Social logins (GitHub / Google) use a
- * different refresh service and are rejected.
+ * into the token objects that lack one.
+ *
+ * Only AWS SSO OIDC credentials (Builder ID, IAM Identity Center) are accepted:
+ * `authMethod` absent or any spelling of `idc` / `builder-id` / `iam`, which are
+ * one kind (refreshed with clientId / clientSecret). Rejected with an error
+ * naming the reason: social logins (GitHub / Google, a different refresh
+ * service), external identity providers (Entra ID / Okta: the refresh would
+ * send the refresh token to an address taken from the credential), and any
+ * other `authMethod`.
  */
 
 import type { KiroCredentials } from '../kiro/model/credentials.js';
@@ -52,11 +59,23 @@ export function parseImport(text: string, name?: string): ParsedImport {
       ? { ...reg, ...t, clientId: reg.clientId, clientSecret: reg.clientSecret }
       : t;
 
-    const authMethod = (str(merged.authMethod) ?? '').toLowerCase();
-    const provider = (str(merged.provider) ?? '').toLowerCase();
-    if (authMethod === 'social' || provider === 'google' || provider === 'github') {
+    const kind = credentialKind(merged);
+    if (kind === 'social') {
       errors.push(
         `${label}: social login (GitHub / Google) accounts are not supported; use Builder ID or IAM Identity Center`,
+      );
+      return;
+    }
+    if (kind === 'external-idp') {
+      errors.push(
+        `${label}: external identity provider (Entra ID / Okta) accounts are not supported; use Builder ID or IAM Identity Center`,
+      );
+      return;
+    }
+    if (kind === 'unsupported') {
+      const method = JSON.stringify((str(merged.authMethod) ?? '').slice(0, 32));
+      errors.push(
+        `${label}: unsupported authMethod ${method}; expected idc / builder-id / iam (Builder ID or IAM Identity Center)`,
       );
       return;
     }
@@ -90,6 +109,36 @@ export function parseImport(text: string, name?: string): ParsedImport {
     });
   });
   return { accounts, errors };
+}
+
+/** `authMethod` spellings of one kind: an AWS SSO OIDC device registration. */
+const OIDC_AUTH_METHODS = new Set(['idc', 'builderid', 'iam']);
+const SOCIAL_PROVIDERS = new Set(['google', 'github']);
+/** `authMethod` / `provider` labels of an enterprise identity provider signed in to directly. */
+const EXTERNAL_IDP_LABELS = new Set([
+  'external',
+  'externalidp',
+  'entra',
+  'entraid',
+  'azuread',
+  'okta',
+]);
+
+type CredentialKind = 'oidc' | 'social' | 'external-idp' | 'unsupported';
+
+function credentialKind(f: Flat): CredentialKind {
+  const method = canonical(f.authMethod);
+  const provider = canonical(f.provider);
+  if (method === 'social' || SOCIAL_PROVIDERS.has(provider)) return 'social';
+  if (EXTERNAL_IDP_LABELS.has(method) || EXTERNAL_IDP_LABELS.has(provider)) return 'external-idp';
+  // A token endpoint of its own: not refreshable at the AWS OIDC endpoint of a region.
+  if (str(f.tokenEndpoint)) return 'external-idp';
+  return method === '' || OIDC_AUTH_METHODS.has(method) ? 'oidc' : 'unsupported';
+}
+
+/** Lower case without separators, so `builder-id`, `builder_id` and `BuilderId` read the same. */
+function canonical(v: unknown): string {
+  return (str(v) ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function parseJsonValues(text: string): unknown[] {

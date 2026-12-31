@@ -69,6 +69,52 @@ describe('parseImport', () => {
     expect(errors[1]).toMatch(/clientSecret/);
   });
 
+  it('reads idc, builder-id and iam in any spelling as one kind', () => {
+    const methods = ['idc', 'IdC', 'builder-id', 'BuilderId', 'builder_id', 'iam', 'IAM'];
+    const { accounts, errors } = parseImport(
+      JSON.stringify(
+        methods.map((authMethod, i) => ({
+          refreshToken: `r${i}`,
+          clientId: 'c',
+          clientSecret: 's',
+          authMethod,
+        })),
+      ),
+    );
+    expect(errors).toEqual([]);
+    expect(accounts).toHaveLength(methods.length);
+  });
+
+  it('rejects external identity provider (Entra ID / Okta) credentials with a clear error', () => {
+    const { accounts, errors } = parseImport(
+      JSON.stringify([
+        { refreshToken: 'r1', clientId: 'c', clientSecret: 's', authMethod: 'external_idp' },
+        { refreshToken: 'r2', clientId: 'c', provider: 'Okta' },
+        { refreshToken: 'r3', provider: 'EntraID' },
+        {
+          refreshToken: 'r4',
+          clientId: 'c',
+          clientSecret: 's',
+          tokenEndpoint: 'https://idp.example.com/oauth2/token',
+        },
+      ]),
+    );
+    expect(accounts).toEqual([]);
+    expect(errors).toHaveLength(4);
+    for (const e of errors) {
+      expect(e).toMatch(/external identity provider .* not supported/);
+      expect(e).not.toContain('idp.example.com');
+    }
+  });
+
+  it('rejects an authMethod it does not know, naming it', () => {
+    const { accounts, errors } = parseImport(
+      JSON.stringify({ refreshToken: 'r', clientId: 'c', clientSecret: 's', authMethod: 'saml' }),
+    );
+    expect(accounts).toEqual([]);
+    expect(errors).toEqual([expect.stringMatching(/unsupported authMethod "saml"/)]);
+  });
+
   it('reports invalid JSON and text without a refresh token', () => {
     expect(() => parseImport('not json')).toThrow(/not valid JSON/);
     expect(parseImport('{"clientId":"c"}').errors[0]).toMatch(/refreshToken/);
