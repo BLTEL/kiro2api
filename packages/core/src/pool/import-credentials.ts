@@ -19,10 +19,14 @@
  * A registration-only object (client id/secret, no refresh token) is merged
  * into the token objects that lack one.
  *
- * Rejected with an error naming the reason: social logins (GitHub / Google, a
- * different refresh service) and external identity providers (Entra ID / Okta:
- * the refresh would send the refresh token to an address taken from the
- * credential). An external one is told by its `authMethod`, or by a
+ * - A social login (GitHub / Google): `{ refreshToken, authMethod: 'social' }`, or any
+ *   credential whose `provider` is google / github. Refreshed by Kiro's own auth service
+ *   instead of AWS SSO OIDC, so it comes **without** a client registration — missing
+ *   clientId / clientSecret is not an error for this kind.
+ *
+ * Rejected with an error naming the reason: external identity providers (Entra
+ * ID / Okta — the refresh would send the refresh token to an address taken from
+ * the credential). An external one is told by its `authMethod`, or by a
  * `tokenEndpoint` whose host is not AWS SSO OIDC; never by `provider`, since
  * Identity Center may use Okta / Entra as its identity source. Everything else
  * is one kind, an AWS SSO OIDC credential (Builder
@@ -80,12 +84,6 @@ export function parseImport(text: string, name?: string): ParsedImport {
       : t;
 
     const kind = credentialKind(merged);
-    if (kind === 'social') {
-      errors.push(
-        `${label}: social login (GitHub / Google) accounts are not supported; use Builder ID or IAM Identity Center`,
-      );
-      return;
-    }
     if (kind === 'external-idp') {
       errors.push(
         `${label}: external identity provider (Entra ID / Okta) accounts are not supported; use Builder ID or IAM Identity Center`,
@@ -94,30 +92,45 @@ export function parseImport(text: string, name?: string): ParsedImport {
     }
     const clientId = str(merged.clientId);
     const clientSecret = str(merged.clientSecret);
-    if (!clientId || !clientSecret) {
+    // A social credential is refreshed without a device registration, so it has no
+    // clientId / clientSecret to miss (see `socialRefreshTokenOf`).
+    if (kind !== 'social' && (!clientId || !clientSecret)) {
       errors.push(`${label}: missing clientId / clientSecret (paste the device registration too)`);
       return;
     }
     const startUrl = str(merged.startUrl);
     const region = str(merged.region);
-    const credentials: KiroCredentials = {
-      refreshToken: str(merged.refreshToken),
-      accessToken: str(merged.accessToken),
-      expiresAt: normalizeExpiry(merged.expiresAt),
-      clientId,
-      clientSecret,
-      region,
-      authRegion: str(merged.authRegion),
-      apiRegion: str(merged.apiRegion),
-      profileArn: str(merged.profileArn),
-    };
+    const credentials: KiroCredentials =
+      kind === 'social'
+        ? {
+            authMethod: 'social',
+            refreshToken: str(merged.refreshToken),
+            accessToken: str(merged.accessToken),
+            expiresAt: normalizeExpiry(merged.expiresAt),
+            region,
+            apiRegion: str(merged.apiRegion),
+            profileArn: str(merged.profileArn),
+          }
+        : {
+            refreshToken: str(merged.refreshToken),
+            accessToken: str(merged.accessToken),
+            expiresAt: normalizeExpiry(merged.expiresAt),
+            clientId,
+            clientSecret,
+            region,
+            authRegion: str(merged.authRegion),
+            apiRegion: str(merged.apiRegion),
+            profileArn: str(merged.profileArn),
+          };
     accounts.push({
       name:
         tokens.length > 1
           ? (str(merged.name) ?? str(merged.email) ?? undefined)
           : (name ?? str(merged.name) ?? str(merged.email)),
-      source: 'import',
-      startUrl: startUrl && !isBuilderIdStartUrl(startUrl) ? startUrl : undefined,
+      source: kind === 'social' ? 'social' : 'import',
+      // A social account has no organisation, so no Start URL either.
+      startUrl:
+        kind !== 'social' && startUrl && !isBuilderIdStartUrl(startUrl) ? startUrl : undefined,
       credentials,
     });
   });
@@ -150,7 +163,14 @@ const AWS_OIDC_HOST = /^oidc\.[a-z]{2}(?:-gov)?-[a-z]+-\d\.amazonaws\.com$/;
 
 function credentialKind(f: Flat): CredentialKind {
   const method = canonical(f.authMethod);
-  if (method === 'social' || SOCIAL_PROVIDERS.has(canonical(f.provider))) return 'social';
+  // An explicit `authMethod: social` is the exporter saying so outright.
+  if (method === 'social') return 'social';
+  // `provider` alone is only a hint: Identity Center may sit on an external identity source,
+  // Google Workspace among them. A credential carrying a device registration is refreshed by
+  // AWS SSO OIDC, so it stays OIDC — filing it as social would strip the registration, send an
+  // AWS refresh token to the Kiro auth service, and disable the account on the 401.
+  const registered = Boolean(str(f.clientId) && str(f.clientSecret));
+  if (!registered && SOCIAL_PROVIDERS.has(canonical(f.provider))) return 'social';
   // `provider` does not count here: Identity Center may sit on Okta / Entra as identity source.
   if (EXTERNAL_IDP_METHODS.has(method)) return 'external-idp';
   const endpoint = str(f.tokenEndpoint);

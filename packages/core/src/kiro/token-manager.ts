@@ -3,8 +3,14 @@
  *
  * 负责 kiro-cli device code flow 凭据的 token 过期检测和刷新。暴露
  * `SingleTokenManager` 管理单个凭据的生命周期：lazy refresh、并发互斥、
- * 刷新后写回同一个 SQLite 库。Token refresh 唯一路径是 AWS SSO OIDC
- * `CreateToken` API（camelCase Smithy wire format）。
+ * 刷新后写回同一个 SQLite 库。
+ *
+ * Token refresh 有两条路，按凭据的 `authMethod` 分流（判别子 `socialRefreshTokenOf`）：
+ *   - 设备码 / IAM Identity Center → AWS SSO OIDC `CreateToken`（`refreshToken`，
+ *     camelCase Smithy wire format，带设备注册的 clientId / clientSecret）。
+ *   - GitHub / Google 社交登录 → Kiro 自己的 auth service（`refreshSocialToken`，
+ *     只发 refresh token，没有设备注册）。
+ * API Key 凭据两条都不走：它自己就是 bearer（`apiKeyOf`）。
  */
 
 import axios from 'axios';
@@ -26,8 +32,14 @@ import {
   apiKeyOf,
   credentialEffectiveApiRegion,
   credentialEffectiveAuthRegion,
+  socialRefreshTokenOf,
 } from './model/credentials.js';
-import type { TokenRefreshRequest, TokenRefreshResponse } from './model/token-refresh.js';
+import type {
+  SocialTokenRefreshRequest,
+  SocialTokenRefreshResponse,
+  TokenRefreshRequest,
+  TokenRefreshResponse,
+} from './model/token-refresh.js';
 import type { UsageLimitsResponse } from './model/usage-limits.js';
 import { applyRetryHeaders } from './retry-executor.js';
 import {
@@ -75,7 +87,12 @@ export function validateRefreshToken(
 // RefreshTokenInvalidError / KiroHttpError
 // ---------------------------------------------------------------------------
 
-/** refreshToken 被上游永久作废（400 + invalid_grant） */
+/**
+ * refreshToken 被上游永久作废，只有重新登录能恢复。
+ *
+ * OIDC：400 + `invalid_grant`。社交登录：400 + `invalid_grant`，或账号刷新成功过一次之后的 401
+ * （见 `refreshSocialToken`）。号池收到它就停用账号（`#disableInvalidRefresh`），不再冷却重试。
+ */
 export class RefreshTokenInvalidError extends Error {
   constructor(message: string) {
     super(message);
@@ -152,6 +169,11 @@ export async function refreshToken(
   http: EgressHttp = {},
 ): Promise<KiroCredentials> {
   validateRefreshToken(credentials);
+  // A social credential has no device registration: sending it here would fail on the missing
+  // clientId and cool the account down for ever. Callers must branch (`refreshCredential`).
+  if (socialRefreshTokenOf(credentials)) {
+    throw new Error('social login credentials must be refreshed by refreshSocialToken');
+  }
 
   const log = getLogger();
   const refreshStart = Date.now();
@@ -250,6 +272,174 @@ export async function refreshToken(
   }
 
   return newCredentials;
+}
+
+// ---------------------------------------------------------------------------
+// Token 刷新（社交登录：Kiro auth service）
+// ---------------------------------------------------------------------------
+
+/**
+ * 社交登录凭据的刷新端点。
+ *
+ * 官方固定 us-east-1，**不随凭据的 region 变**——社交登录只有这一个 auth service，
+ * 把凭据的 region 拼进来会打到不存在的主机。
+ * **来源：参考实现，未抓包验证**（见 PITFALLS「社交登录凭据的刷新 wire」）。
+ */
+const SOCIAL_REFRESH_HOST = 'prod.us-east-1.auth.desktop.kiro.dev';
+
+/**
+ * 社交登录账号共享的 CodeWhisperer profile ARN。
+ *
+ * 不是占位符：社交账号没有自己的 profile，上游就认这一个。**绝不要**拿社交凭据去调
+ * `ListAvailableProfiles` 发现 profile（见 `socialProfile`，`pool/profiles.ts`）。
+ */
+export const SOCIAL_PROFILE_ARN =
+  'arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK';
+
+/**
+ * Lifetime assumed for a refreshed social access token when the response gives no `expiresIn`.
+ *
+ * **An assumption, not a measured value** — no capture shows the real lifetime. Picked so that
+ * being wrong is cheap in both directions:
+ *   - Too long: a request made after the real expiry gets a 401 bearer-invalid, which
+ *     `RetryExecutor` answers with `forceRefreshToken` and one retry. One extra round trip.
+ *   - Too short: must stay well above the 10-minute `isTokenExpiringSoon` window, or every
+ *     request would trigger a refresh. One hour clears it.
+ */
+const SOCIAL_DEFAULT_EXPIRES_IN_S = 3600;
+
+/**
+ * 刷新社交登录（GitHub / Google）凭据的 token。
+ *
+ * 和 OIDC 刷新是**两个服务**，共同点只有「POST 一个 camelCase 的 JSON」：
+ *   - 只发 `{refreshToken}`，没有设备注册的 clientId / clientSecret，也没有 `grantType`。
+ *   - 固定 `prod.us-east-1.auth.desktop.kiro.dev`，不按 region 拼 host。
+ *   - 不发 `amz-sdk-*` 重试头：这不是 AWS SDK 的端点，补一个没抓到过的头等于凭空改画像。
+ *
+ * 失效判定**与 OIDC 有意不同**：400 + `invalid_grant`（参考实现、未实测）无条件算 refresh token
+ * 永久失效；401（实测）只在这个账号刷新成功过一次之后才算（`socialRefreshVerifiedAt`）。都走
+ * `RefreshTokenInvalidError` → 号池停用该账号；429 只当限速，交给上层冷却。理由见函数体注释与
+ * PITFALLS。
+ *
+ * `expiresIn` 缺省时按 `SOCIAL_DEFAULT_EXPIRES_IN_S` 写 `expiresAt`，**从不**留空：留空会被读成
+ * 已过期，`doRefresh` 就把整个响应连同轮换过的 refresh token 一起丢掉。
+ *
+ * **wire 来源：参考实现，未抓包验证**。上游认不认只能拿真实社交账号验证，见 PITFALLS
+ * 「社交登录凭据的刷新 wire」。守卫 `test/kiro/social-refresh.test.ts`。
+ */
+export async function refreshSocialToken(
+  credentials: KiroCredentials,
+  http: EgressHttp = {},
+): Promise<KiroCredentials> {
+  const refreshToken = socialRefreshTokenOf(credentials);
+  if (!refreshToken) throw new Error('Missing refreshToken in social login credentials');
+
+  const log = getLogger();
+  const refreshStart = Date.now();
+  log.info({ msg: 'refreshing token (social login)' });
+
+  const body: SocialTokenRefreshRequest = { refreshToken };
+  const response = await axios
+    .create({ timeout: 60_000 })
+    .post(`https://${SOCIAL_REFRESH_HOST}/refreshToken`, body, {
+      headers: {
+        'content-type': 'application/json',
+        accept: '*/*',
+        'accept-encoding': 'gzip',
+        'user-agent': 'Kiro-CLI',
+        host: SOCIAL_REFRESH_HOST,
+      },
+      validateStatus: () => true,
+      ...http,
+    });
+
+  const status = response.status;
+  if (status < 200 || status >= 300) {
+    const bodyText =
+      typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '');
+
+    // refresh token 被拒 → 永久失败，只有重新登录能恢复。两种形态：
+    //   - 400 + invalid_grant（来源：参考实现，未实测到）。这个响应体点名了 refresh token 无效，
+    //     不会是请求格式错误造成的，所以无条件收。
+    //   - 401（实测：拿一个无效 token 直打该端点，返回 `{"message":"Bad credentials"}`）。
+    //     **只在这个账号刷新成功过一次之后**才算永久失效（`socialRefreshVerifiedAt`）。
+    //     原因：wire 没有抓包证据，一个 401 分不清是 token 被吊销了，还是我们的请求格式不对、
+    //     上游根本没读到 token。成功过一次 = 证明 wire 对这个账号是通的，之后的 401 才只可能在说
+    //     token 本身。还没成功过的 401 当普通失败，交给号池冷却重试。负责人 2027-01-01 定。
+    //     代价（负责人已接受）：导入时就已经死掉的 token 永远刷新不成功，会一直冷却重试。
+    //     和 OIDC 路径**有意不同**：AWS SSO OIDC 的 401 是 `invalid_client`，说的是设备注册不对；
+    //     社交凭据没有设备注册，所以这里的 401 才可能算到 token 头上。
+    const verified = credentials.socialRefreshVerifiedAt !== undefined;
+    if (
+      (status === 401 && verified) ||
+      (status === 400 &&
+        bodyText.includes('"invalid_grant"') &&
+        bodyText.includes('Invalid refresh token provided'))
+    ) {
+      throw new RefreshTokenInvalidError(
+        `social login refreshToken rejected (HTTP ${status}): ${bodyText}. ` +
+          'Sign in again with GitHub / Google and paste the new credential.',
+      );
+    }
+
+    const errorMsg =
+      status === 401
+        ? 'Credentials rejected by the auth service (not yet proven permanent: no successful refresh yet)'
+        : status === 403
+          ? 'Insufficient permissions to refresh token'
+          : status === 429
+            ? 'Rate limited'
+            : status >= 500 && status < 600
+              ? 'Server error, Kiro auth service temporarily unavailable'
+              : 'Token refresh failed';
+    const retryAfter = extractRetryAfter(response.headers);
+    log.error({
+      msg: 'upstream http error',
+      endpoint: 'social-refresh',
+      upstream_status: status,
+      upstream_body: bodyText,
+      upstream_retry_after: retryAfter,
+    });
+    throw new KiroHttpError(status, errorMsg, bodyText, retryAfter);
+  }
+
+  const data = response.data as SocialTokenRefreshResponse;
+  log.info({
+    msg: 'token refreshed',
+    duration_ms: Date.now() - refreshStart,
+    status,
+  });
+
+  const newCredentials: KiroCredentials = { ...credentials };
+  newCredentials.accessToken = data.accessToken;
+  // Rotates: a response that carries a new one invalidates the one we sent.
+  if (data.refreshToken) newCredentials.refreshToken = data.refreshToken;
+  // Always written, never left as it was: `expiresIn` is optional, and a credential without a
+  // fresh `expiresAt` reads as expired, which makes `doRefresh` throw the whole response away —
+  // a rotated refresh token with it, so the next refresh would send the dead one.
+  const expiresIn = data.expiresIn ?? SOCIAL_DEFAULT_EXPIRES_IN_S;
+  newCredentials.expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+  newCredentials.profileArn = data.profileArn ?? credentials.profileArn ?? SOCIAL_PROFILE_ARN;
+  // Proof the wire works for this account: from now on a 401 means the token itself.
+  newCredentials.socialRefreshVerifiedAt ??= new Date().toISOString();
+
+  return newCredentials;
+}
+
+/**
+ * 刷新一个凭据，按认证方式分流到对应的服务。
+ *
+ * **每个刷新调用点都必须走这里**，不要直接调 `refreshToken`：社交凭据掉进 OIDC
+ * `CreateToken` 会因为缺 clientId 把账号永久冷却（判别子 `socialRefreshTokenOf`）。
+ * API Key 凭据根本到不了这里（`apiKeyOf` 在所有过期判断之前就分流了）。
+ */
+export async function refreshCredential(
+  credentials: KiroCredentials,
+  config: Config,
+  http: EgressHttp = {},
+): Promise<KiroCredentials> {
+  if (socialRefreshTokenOf(credentials)) return refreshSocialToken(credentials, http);
+  return refreshToken(credentials, config, http);
 }
 
 /**
@@ -683,7 +873,7 @@ export class SingleTokenManager implements TokenSource {
     let newCreds: KiroCredentials;
     let newSource: CredentialPersistence = this._source;
     try {
-      newCreds = await refreshToken(this._credentials, this._config, this.http());
+      newCreds = await refreshCredential(this._credentials, this._config, this.http());
     } catch (e: unknown) {
       if (this.shouldRetryFromSqlite(e)) {
         getLogger().warn({ msg: 'token refresh failed, reloading from SQLite', error: String(e) });
@@ -756,10 +946,10 @@ export class SingleTokenManager implements TokenSource {
       if (!refreshChanged) throw originalError;
     }
 
-    // 至多一次重试，不递归；OIDC 再失败时保留原内存与 SQLite，等待后续真正的新登录。
+    // 至多一次重试，不递归；再失败时保留原内存与 SQLite，等待后续真正的新登录。
     return {
       ...result,
-      credentials: await refreshToken(result.credentials, this._config, this.http()),
+      credentials: await refreshCredential(result.credentials, this._config, this.http()),
     };
   }
 

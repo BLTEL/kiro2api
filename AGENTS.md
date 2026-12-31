@@ -70,6 +70,7 @@ openai/                 OpenAI 兼容层:语义核心复用 claude,只做协议�
 | OpenAI 缓存命中 / 推理往返信封 | `resolveCacheReadTokens`;`claude/reasoning-envelope.ts` |
 | GPT 推理(不透明) | `claude/stream/opaque-reasoning.ts` → Messages `redacted_thinking`、Responses `encrypted_content`,Chat 不回传 |
 | conversationId / rootConversationId / agentContinuationId / agentMode | `resolveConversationIdentity`(`claude/converter.ts`);Codex 线程 `responsesSession` |
+| 凭据分几类 / 各自怎么刷新 | `kiro/model/credentials.ts` 的 `KiroAuthMethod` + 判别子 `apiKeyOf`(API Key,不刷新)/ `socialRefreshTokenOf`(社交登录);分流点 `refreshCredential`(`kiro/token-manager.ts`) |
 | 身份覆写 | `IDENTITY_OVERRIDE_DIRECTIVE` + `KIRO2CLAUDE_IDENTITY_OVERRIDE`(默认关,原因见该常量头注释) |
 | 网关往对话里塞了哪些文本 | `converter.ts` 文件头导出常量 + `prependImageLegend` / `imagePlaceholder`;system 前缀与中途插入见踩坑「注入文本」 |
 | 上游 status → 下游 status / 容量不足 / 额度耗尽 | `classifyErrorBody` + `matchQuotaExhausted` + `MODEL_CAPACITY_REASONS`(`kiro/provider-error.ts`)→ `classifyProviderError`(`claude/error-mapper.ts`);`/kiro/usage` 见 `translateUsageError`(`routes/kiro.ts`) |
@@ -146,6 +147,7 @@ openai/                 OpenAI 兼容层:语义核心复用 claude,只做协议�
 ### 鉴权 · 凭据 · 构建部署
 
 - **AWS SSO OIDC wire**:Smithy 协议,请求 / 响应都是 camelCase
+- **社交登录另走一个服务**:GitHub / Google 凭据由 Kiro 自己的 auth service 刷新、没有设备注册,掉进 OIDC 会永久冷却账号;分流必经 `refreshCredential`,见 PITFALLS「社交登录凭据的刷新 wire」
 - **API key 比较**:必须 `crypto.timingSafeEqual`
 - **SQLite 凭据不可跨机器**:refresh 可能返回新 refreshToken 写回 SQLite
 - **better-sqlite3 跨架构**:Mac → Linux 容器构建必须在 builder 阶段编译

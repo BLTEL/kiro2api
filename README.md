@@ -42,7 +42,7 @@ docker run -d --name kiro2api --restart unless-stopped \
 2. **IAM Identity Center 登录**：学校或公司的账号，填管理员给的 Start URL 和 Region，其余同上。
 3. **粘贴或上传凭据**：粘贴或上传（可以一次选多个文件）kiro.rs 的 `credentials.json`、kiro-cli / Kiro IDE 的 token 文件加注册文件，或者另一台 kiro2api 导出的账号文件。
 
-GitHub、Google 登录的账号不支持。
+GitHub、Google 登录的账号也从第 3 种加：凭据里带上 `"authMethod": "social"`（或者 `provider` 是 `google` / `github`）就行，这类账号不需要 clientId / clientSecret。后台没有社交登录的「开始登录」流程，只能粘贴现成的凭据；它的刷新走 Kiro 自己的服务，没有抓包验证过，上游若改了格式会刷新失败。
 
 已导入的账号缺少 `profileArn` 时，启动服务或点击「查额度」会自动尝试补全。使用组织账号时请保留 Start URL。若显示「额度查询失败」，先检查账号配置和网络，再点「查额度」重试，无需反复导入。
 

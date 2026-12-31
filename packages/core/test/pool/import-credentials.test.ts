@@ -56,17 +56,131 @@ describe('parseImport', () => {
     expect(accounts[0].startUrl).toBe('https://d-123.awsapps.com/start');
   });
 
-  it('rejects social logins and entries without a client registration', () => {
+  it('rejects entries without a client registration', () => {
     const { accounts, errors } = parseImport(
-      JSON.stringify([
-        { refreshToken: 'r1', authMethod: 'social', provider: 'Github' },
-        { refreshToken: 'r2', clientId: 'c2' },
-      ]),
+      JSON.stringify([{ refreshToken: 'r2', clientId: 'c2' }]),
     );
     expect(accounts).toEqual([]);
-    expect(errors).toHaveLength(2);
-    expect(errors[0]).toMatch(/social/);
-    expect(errors[1]).toMatch(/clientSecret/);
+    expect(errors).toEqual([expect.stringMatching(/clientSecret/)]);
+  });
+
+  describe('social logins (GitHub / Google)', () => {
+    it('takes a social credential without a client registration', () => {
+      const { accounts, errors } = parseImport(
+        JSON.stringify({ refreshToken: 'r1', authMethod: 'social', provider: 'Github' }),
+        'my github',
+      );
+      expect(errors).toEqual([]);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0]).toMatchObject({
+        name: 'my github',
+        source: 'social',
+        credentials: { authMethod: 'social', refreshToken: 'r1' },
+      });
+      // No device registration to carry, and none invented.
+      expect(accounts[0].credentials.clientId).toBeUndefined();
+      expect(accounts[0].credentials.clientSecret).toBeUndefined();
+    });
+
+    it('reads google / github in any spelling, from authMethod or provider', () => {
+      const shapes = [
+        { refreshToken: 'r0', authMethod: 'social' },
+        { refreshToken: 'r1', provider: 'Google' },
+        { refreshToken: 'r2', provider: 'github' },
+        { refreshToken: 'r3', authMethod: 'Social', provider: 'GitHub' },
+      ];
+      const { accounts, errors } = parseImport(JSON.stringify(shapes));
+      expect(errors).toEqual([]);
+      expect(accounts.map((a) => a.source)).toEqual(['social', 'social', 'social', 'social']);
+      expect(accounts.every((a) => a.credentials.authMethod === 'social')).toBe(true);
+    });
+
+    it('keeps accessToken, expiry and a profileArn the export already carried', () => {
+      const { accounts } = parseImport(
+        JSON.stringify({
+          refresh_token: 'r',
+          access_token: 'a',
+          expires_at: 1767225600,
+          auth_method: 'social',
+          profile_arn: 'arn:aws:codewhisperer:us-east-1:111:profile/EXPORTED',
+        }),
+      );
+      expect(accounts[0].credentials).toMatchObject({
+        authMethod: 'social',
+        refreshToken: 'r',
+        accessToken: 'a',
+        expiresAt: '2026-01-01T00:00:00.000Z',
+        profileArn: 'arn:aws:codewhisperer:us-east-1:111:profile/EXPORTED',
+      });
+    });
+
+    it('does not keep a start URL: a social account has no organisation', () => {
+      const { accounts } = parseImport(
+        JSON.stringify({
+          refreshToken: 'r',
+          authMethod: 'social',
+          startUrl: 'https://d-123.awsapps.com/start',
+        }),
+      );
+      expect(accounts[0].startUrl).toBeUndefined();
+    });
+
+    it('does not take a device registration pasted alongside it', () => {
+      // The registration belongs to the OIDC entry; a social credential must not borrow it,
+      // or the refresh would be sent to AWS SSO OIDC instead of the Kiro auth service.
+      const text = [
+        JSON.stringify({ refreshToken: 'social-r', authMethod: 'social' }),
+        JSON.stringify({ clientId: 'cid', clientSecret: 'csec' }),
+      ].join('\n');
+      const { accounts, errors } = parseImport(text);
+      expect(errors).toEqual([]);
+      expect(accounts).toHaveLength(1);
+      expect(accounts[0].credentials.clientId).toBeUndefined();
+      expect(accounts[0].credentials.clientSecret).toBeUndefined();
+    });
+
+    it('keeps an IdC credential whose identity source is Google or GitHub as IdC', () => {
+      // Identity Center can sit on an external identity source, Google Workspace among them,
+      // so `provider` alone does not make a credential social. One that carries a device
+      // registration is refreshed by AWS SSO OIDC: taking it as social would strip the
+      // registration, send an AWS refresh token to the Kiro auth service, get a 401, and
+      // disable the account for good. Before PR #20 this shape was refused outright, so it
+      // must not now be silently mis-filed. Review finding on PR #20.
+      const { accounts, errors } = parseImport(
+        JSON.stringify([
+          {
+            refreshToken: 'r1',
+            clientId: 'c',
+            clientSecret: 's',
+            provider: 'Google',
+            startUrl: 'https://d-123.awsapps.com/start',
+          },
+          { refreshToken: 'r2', clientId: 'c', clientSecret: 's', provider: 'GitHub' },
+        ]),
+      );
+      expect(errors).toEqual([]);
+      expect(accounts.map((a) => a.source)).toEqual(['import', 'import']);
+      for (const a of accounts) {
+        expect(a.credentials.authMethod).toBeUndefined();
+        expect(a.credentials).toMatchObject({ clientId: 'c', clientSecret: 's' });
+      }
+      expect(accounts[0].startUrl).toBe('https://d-123.awsapps.com/start');
+    });
+
+    it('still takes an explicit authMethod: social over a registration it carries', () => {
+      // `authMethod` is the exporter saying so outright; only the `provider` inference yields
+      // to the presence of a registration.
+      const { accounts } = parseImport(
+        JSON.stringify({
+          refreshToken: 'r',
+          authMethod: 'social',
+          clientId: 'c',
+          clientSecret: 's',
+        }),
+      );
+      expect(accounts[0].source).toBe('social');
+      expect(accounts[0].credentials.clientId).toBeUndefined();
+    });
   });
 
   it('reads idc, builder-id and iam in any spelling as one kind', () => {
