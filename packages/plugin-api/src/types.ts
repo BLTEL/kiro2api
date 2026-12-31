@@ -46,7 +46,7 @@ export interface PluginContext {
   readonly env: NodeJS.ProcessEnv;
   /** Auth API key the host expects on incoming requests. */
   readonly apiKey: string;
-  /** Register usage-finish hooks. */
+  /** Register usage-finish hooks and (since 1.1) request-audit hooks. */
   readonly registerHook: HookRegistrar;
   /**
    * Look up host-provided capabilities by name. Returns undefined if the
@@ -84,9 +84,99 @@ export interface HookRegistrar {
    * skipped.
    */
   onUsageFinish(handler: UsageFinishHook): void;
+
+  /**
+   * @since 1.1
+   *
+   * Register a request-audit handler. The host calls it once per model request
+   * (Claude Messages, OpenAI Chat Completions, OpenAI Responses, and their
+   * `/api/*` mirrors), after the request body is parsed and before anything is
+   * sent upstream: stream and non-stream requests alike, including the hosted
+   * web_search path.
+   *
+   * Handlers run one after another in registration order (the loader's
+   * dependsOn order). The first `reject` wins and later handlers are not
+   * called. A handler that throws, or resolves to something other than a
+   * decision, is logged at warn and counts as `allow`. A rejected request gets
+   * an error body in its endpoint's protocol carrying `message`; upstream is
+   * not called and onUsageFinish does not fire for it.
+   *
+   * The host awaits the handler on the request path, so its latency adds to
+   * every request. Optional so plugins can feature-detect it on a 1.0 host
+   * (`ctx.registerHook.onRequestAudit?.(...)`).
+   */
+  onRequestAudit?(handler: RequestAuditHook): void;
 }
 
 export type UsageFinishHook = (event: UsageFinishEvent) => void | Promise<void>;
+
+/** @since 1.1 */
+export type RequestAuditHook = (
+  event: RequestAuditEvent,
+) => RequestAuditDecision | Promise<RequestAuditDecision>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Request audit event (@since 1.1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Model endpoint a request came in on. The `/api/*` mirrors report the same
+ * value as their full-usage counterparts.
+ */
+export type RequestAuditEndpoint = 'messages' | 'chat-completions' | 'responses';
+
+export interface RequestAuditEvent {
+  readonly endpoint: RequestAuditEndpoint;
+  /** Model identifier as sent by the client. */
+  readonly model: string;
+  /**
+   * Upstream model id the host maps `model` to (e.g. 'claude-opus-5.5'), the
+   * same value as the usage meta key 'kiro.pricedModel'. Undefined when the
+   * host does not know the model: such a request is answered 400 right after
+   * the audit, except on the hosted web_search path, which does not use the
+   * model.
+   */
+  readonly upstreamModel: string | undefined;
+  readonly stream: boolean;
+  /** Request correlation id (the `x-request-id` response header, `reqId` in host logs). */
+  readonly reqId: string;
+  /** Reserved for multi-key auth: id of the client API key. Always undefined on this host. */
+  readonly clientKeyId?: string;
+  /**
+   * Text blocks of the last `user` message, in order and unmodified; string
+   * content counts as one block. Tool results, images and documents are left
+   * out, so a tool-result turn without text gives an empty array. System
+   * prompts, earlier turns and tool definitions are never included. OpenAI
+   * requests are read after the host converted them to the Messages shape.
+   */
+  readonly lastUserTextBlocks: readonly string[];
+}
+
+export type RequestAuditDecision =
+  | {
+      readonly action: 'allow';
+      /** Short label for host logs (see `label` below). */
+      readonly label?: string;
+    }
+  | {
+      readonly action: 'reject';
+      /**
+       * HTTP status of the error response. Anything outside 400–499, and 408 /
+       * 409 / 429 (statuses SDKs retry automatically), is sent as 400.
+       */
+      readonly status: number;
+      /**
+       * Error message sent to the client verbatim. Keep it neutral: no category,
+       * matched keyword, hash or service name.
+       */
+      readonly message: string;
+      /**
+       * Short machine-readable label, recorded in the host's access log line and
+       * admin request log (`audit` field) and cut to 64 characters. Never sent
+       * to the client.
+       */
+      readonly label: string;
+    };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Upstream capabilities
