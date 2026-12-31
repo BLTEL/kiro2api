@@ -1,3 +1,15 @@
+# [1.18.0](https://github.com/BLTEL/kiro2api/compare/v1.17.1...v1.18.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **pool:** 社交账号刷新不带有效期也能用，401 首次成功后才判失效 ([#17](https://github.com/BLTEL/kiro2api/issues/17)) ([22f6df5](https://github.com/BLTEL/kiro2api/commit/22f6df5cff6cf34834fff7d2c36fa54ee970dd06)), closes [#20](https://github.com/BLTEL/kiro2api/issues/20)
+
+
+### Features
+
+* **pool:** 号池能加 GitHub / Google 社交登录账号 ([#17](https://github.com/BLTEL/kiro2api/issues/17)) ([ba66ce4](https://github.com/BLTEL/kiro2api/commit/ba66ce4a61797eea07143269a5d2422d4cbbba1c))
+
 ## [1.17.1](https://github.com/BLTEL/kiro2api/compare/v1.17.0...v1.17.1) (2026-12-31)
 
 
