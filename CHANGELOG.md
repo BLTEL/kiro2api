@@ -1,3 +1,25 @@
+# [1.15.0](https://github.com/BLTEL/kiro2api/compare/v1.14.1...v1.15.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **claude:** system 以计费头开头时，模拟缓存只去掉计费头那一行 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([ce09c1d](https://github.com/BLTEL/kiro2api/commit/ce09c1d316ee769191dec24f7467e4d228a792e0))
+* **claude:** tool_result 内层 block 的 cache_control 计入断点上限并算作断点 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([8af45dd](https://github.com/BLTEL/kiro2api/commit/8af45dd8398a4e9f898a2a2b1f2bf10897500a14))
+* **claude:** 只有计费头的 system 块上的 cache_control 照常校验并占名额 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([0208e49](https://github.com/BLTEL/kiro2api/commit/0208e49691a0bc76a89ffc2bec4bef44a718423b))
+* **claude:** 固定比例模式不再把 Claude 路由上的 GPT 请求也算成缓存命中 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([bd4397b](https://github.com/BLTEL/kiro2api/commit/bd4397b82065812b6c674081d60878a850f9f240))
+* **claude:** 嵌套过深的请求体不再让模拟缓存抛错，改为不模拟 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([f41d9d9](https://github.com/BLTEL/kiro2api/commit/f41d9d9c8acd0534dd75d6b06cb81e9b1f1ab015))
+* **claude:** 末尾消息只有空内容时，模拟缓存仍把本轮输入记为 input ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([22312ca](https://github.com/BLTEL/kiro2api/commit/22312caca1e038c42565dca481053f0de10b467b))
+* **claude:** 末尾消息没有 block 时，模拟缓存仍把本轮输入记为 input ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([4d4392a](https://github.com/BLTEL/kiro2api/commit/4d4392ae4ec62df801d1aae38486498722183aee))
+
+
+### Features
+
+* **claude:** 打开模拟缓存后，下游看到按自己 cache_control 算出的缓存读写 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([a365d3c](https://github.com/BLTEL/kiro2api/commit/a365d3c0a674fd4056f0c95c8a7b38d473d68394))
+* **claude:** 模拟缓存多一个固定比例模式，不看客户端断点直接按比例报缓存 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([e426028](https://github.com/BLTEL/kiro2api/commit/e426028c63155090d7e035c57c7566edfb195a58))
+* **claude:** 模拟缓存往回查时连续的 tool_use、tool_result 各只算一个位置 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([68507ec](https://github.com/BLTEL/kiro2api/commit/68507ec73ef804facfcfe6d1f6bb9e4ece48a54f))
+* **claude:** 模拟缓存有了账本，能记住哪些前缀缓存过、按客户端 Key 分开 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([a71b251](https://github.com/BLTEL/kiro2api/commit/a71b2515e948a51a3c39da1bb148da0e271725a5))
+* **claude:** 能从原始请求体算出模拟缓存的断点和前缀哈希链 ([#4](https://github.com/BLTEL/kiro2api/issues/4)) ([4a0754a](https://github.com/BLTEL/kiro2api/commit/4a0754ae6a732e57855ab00f61cc7803901786a5))
+
 ## [1.14.1](https://github.com/BLTEL/kiro2api/compare/v1.14.0...v1.14.1) (2026-12-31)
 
 
