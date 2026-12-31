@@ -104,8 +104,11 @@ export interface HookRegistrar {
    *
    * The host awaits the handler on the request path, so its latency adds to
    * every request; a handler calling a slow service should set its own,
-   * shorter timeout. Optional so plugins can feature-detect it on a 1.0 host
-   * (`ctx.registerHook.onRequestAudit?.(...)`).
+   * shorter timeout.
+   *
+   * Optional so plugins can feature-detect it on a 1.0 host. A plugin that
+   * finds it absent should log a warn rather than fall silent: an audit plugin
+   * that quietly does nothing looks exactly like one that passed everything.
    */
   onRequestAudit?(handler: RequestAuditHook): void;
 }

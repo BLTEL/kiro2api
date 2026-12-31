@@ -113,7 +113,18 @@ interface HookRegistrar {
 
 `onRequestAudit` 在每个模型请求发上游之前调用一次:Claude Messages、OpenAI Chat Completions、OpenAI Responses 三个端点,含 `/api/*` 镜像,流式与非流式都算,只带 hosted `web_search` 工具的 Messages 请求也算。调用点在请求体解析、转成统一的 Messages 形状之后,分流式 / 非流式之前(Messages 还在 web_search 分流之前)。
 
-它是可选成员:1.0 的 host 没有它,插件写 `ctx.registerHook.onRequestAudit?.(handler)` 做特性检测。
+它是可选成员:1.0 的 host 没有它。插件要做特性检测,并且**在检测不到时打一行 warn**——审计插件静默什么都不做,等于审计没生效却看不出来:
+
+```ts
+if (ctx.registerHook.onRequestAudit) {
+  ctx.registerHook.onRequestAudit(handler);
+} else {
+  ctx.logger.warn(
+    { required_api: 'onRequestAudit' },
+    'my-plugin: host 不支持请求前审计钩子(plugin-api < 1.1),本插件不会审计任何请求',
+  );
+}
+```
 
 ```ts
 interface RequestAuditEvent {
@@ -210,7 +221,7 @@ OpenAI 端点并入 `addExtension` 的扩展;`overrideStandardField` 只取 `cac
 
 `@kiro2claude/plugin-api` 遵循 semver(破坏性改动 = major,策略见 `packages/plugin-api/src/types.ts` 头注释)。插件声明 `apiVersion: '1.x'` 以接入整条 1.x 线。host 注册前用 `assertApiVersion` 校验,只接受字面量 `'1.x'`,其它取值跳过该插件。
 
-1.x 线内只加可选成员,用 `@since` 标注。1.1 加了 `HookRegistrar.onRequestAudit`;同一个插件要兼容 1.0 的 host,调用前先判断它在不在。
+1.x 线内只加可选成员,用 `@since` 标注。1.1 加了 `HookRegistrar.onRequestAudit`;同一个插件要兼容 1.0 的 host,调用前先判断它在不在,判断不到就打一行 warn(见上面的例子),不要静默跳过。
 
 当 2.0 落地(破坏性变更)时,适配后把插件的 `apiVersion` 改为 `'2.x'`。
 
