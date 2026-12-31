@@ -13,6 +13,10 @@
  *    registration is a complete pool credential.
  *
  * All three bodies are camelCase (Smithy wire format), like the refresh call.
+ *
+ * A session started with `targetId` logs an **existing** account in again: the finished
+ * credential goes to `AccountPool.replaceCredentials` instead of `addAccount`, so the account
+ * keeps its id, name, egress and stats (see `relogin` on the session view).
  */
 
 import crypto from 'node:crypto';
@@ -50,11 +54,15 @@ export interface LoginSessionView {
   verificationUriComplete?: string;
   expiresAt: string;
   accountId?: string;
+  /** Set when the login re-credentials that existing account instead of adding one. */
+  relogin?: true;
   error?: string;
 }
 
 interface LoginSession extends LoginSessionView {
   name?: string;
+  /** Set when this login re-credentials an existing account instead of adding one. */
+  targetId?: string;
   /** Egress the new account will use; the whole login already goes through it. */
   egress: string;
   clientId: string;
@@ -70,6 +78,12 @@ export interface StartLoginInput {
   startUrl?: string;
   region?: string;
   name?: string;
+  /**
+   * Log this existing account in again instead of adding one: the finished credential
+   * replaces the account's own (`AccountPool.replaceCredentials`), which keeps its id, name,
+   * egress and stats. The account's egress is used for the login itself too.
+   */
+  targetId?: string;
 }
 
 export class DeviceLoginManager {
@@ -85,9 +99,15 @@ export class DeviceLoginManager {
     const startUrl = normalizeStartUrl(input.startUrl);
     const region = (input.region?.trim() || 'us-east-1').toLowerCase();
     if (!/^[a-z]{2}(-gov)?-[a-z]+-\d$/.test(region)) throw new Error(`invalid region: ${region}`);
+    if (input.targetId !== undefined && !this.#pool.has(input.targetId)) {
+      throw new Error('account not found');
+    }
 
     // Pick the new account's egress now, so its very first upstream call already leaves there.
-    const egress = this.#pool.leastUsedEgress();
+    // A re-login keeps the account on the egress it already has.
+    const egress = input.targetId
+      ? this.#pool.egressOfAccount(input.targetId)
+      : this.#pool.leastUsedEgress();
     const http = egressHttp(egress);
     const reg = await oidcPost<{ clientId: string; clientSecret: string }>(
       http,
@@ -120,6 +140,8 @@ export class DeviceLoginManager {
       startUrl,
       region,
       name: input.name,
+      targetId: input.targetId,
+      relogin: input.targetId ? true : undefined,
       egress,
       userCode: auth.userCode,
       verificationUri: auth.verificationUri,
@@ -132,7 +154,13 @@ export class DeviceLoginManager {
     };
     this.#sessions.set(session.id, session);
     this.#schedule(session);
-    getLogger().info({ msg: 'device login started', session: session.id, region, egress });
+    getLogger().info({
+      msg: 'device login started',
+      session: session.id,
+      region,
+      egress,
+      account: input.targetId,
+    });
     return view(session);
   }
 
@@ -188,23 +216,36 @@ export class DeviceLoginManager {
       return this.#finish(s, 'failed', 'CreateToken returned no refresh token');
     }
     if (s.status !== 'pending') return;
+    const source = isBuilderIdStartUrl(s.startUrl) ? 'builder-id' : 'idc';
     try {
       const profile = await resolveProfile(token.accessToken, s.startUrl, egressHttp(s.egress));
+      const credentials = {
+        accessToken: token.accessToken,
+        refreshToken: token.refreshToken,
+        expiresAt: new Date(Date.now() + (token.expiresIn ?? 3600) * 1000).toISOString(),
+        clientId: s.clientId,
+        clientSecret: s.clientSecret,
+        region: s.region,
+        profileArn: profile?.profileArn,
+        apiRegion: profile?.apiRegion,
+      };
+      // Re-login: the credential goes onto the account that asked for it, keeping its id,
+      // name, egress and stats. A rejected credential leaves the account as it was.
+      if (s.targetId) {
+        await this.#pool.replaceCredentials(s.targetId, {
+          credentials,
+          source,
+          startUrl: s.startUrl,
+        });
+        s.accountId = s.targetId;
+        return this.#finish(s, 'success');
+      }
       const result = await this.#pool.addAccount({
         name: s.name,
-        source: isBuilderIdStartUrl(s.startUrl) ? 'builder-id' : 'idc',
+        source,
         startUrl: s.startUrl,
         egress: s.egress,
-        credentials: {
-          accessToken: token.accessToken,
-          refreshToken: token.refreshToken,
-          expiresAt: new Date(Date.now() + (token.expiresIn ?? 3600) * 1000).toISOString(),
-          clientId: s.clientId,
-          clientSecret: s.clientSecret,
-          region: s.region,
-          profileArn: profile?.profileArn,
-          apiRegion: profile?.apiRegion,
-        },
+        credentials,
       });
       if (result.duplicate) return this.#finish(s, 'failed', result.error);
       s.accountId = result.id;
@@ -242,6 +283,7 @@ function view(s: LoginSession): LoginSessionView {
     verificationUriComplete: s.verificationUriComplete,
     expiresAt: s.expiresAt,
     accountId: s.accountId,
+    relogin: s.relogin,
     error: s.error,
   };
 }

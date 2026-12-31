@@ -10,6 +10,13 @@
  * `origin` 的取值不是 V2 的判别子(V3 交互会话同样发 `KIRO_CLI`,非交互会话发 `AI_EDITOR`),这里钉的是
  * 来源:只能取自 client profile,字面量只许出现在 `kiro/client-profile.ts` 的兜底快照里。
  * GetUsageLimits 仍由 kiro-cli 的 Rust 外壳发,它的 `AmazonCodeWhispererService` target 不在此列。
+ *
+ * ## 放行的偏离:`tokentype: API_KEY`
+ *
+ * fixture 的 `kas` / `shell` 两个身份都是设备码登录录出来的,没有 Kiro API Key 的样本,而
+ * API Key 做 bearer 时上游要靠这个头区分凭据类型。**来源:参考实现,未抓包验证**。这是 KAS
+ * 身份之外唯一有意的头偏离,所以这里显式放行**一处**并钉死它:只许出现在
+ * `kiro/provider.ts`,且只在 `apiKeyOf()` 为真时发——别的账号一个字节都不变。
  */
 
 import fs from 'node:fs';
@@ -58,5 +65,30 @@ describe('upstream wire is kiro-cli V3 only', () => {
     expect(
       files.map((f) => path.relative(SRC_ROOT, f)).filter(isWireBodyBuilder).length,
     ).toBeGreaterThan(2);
+  });
+
+  describe('the one allowed deviation: tokentype: API_KEY', () => {
+    const PROVIDER = path.join('kiro', 'provider.ts');
+    /** The header as it goes on the wire: a key named `tokentype`, in any casing. */
+    const HEADER_KEY = /\btokentype\s*:/gi;
+
+    it('is written in no source file but the provider', () => {
+      const hits = files
+        .map((f) => path.relative(SRC_ROOT, f))
+        .filter((rel) => {
+          HEADER_KEY.lastIndex = 0;
+          return HEADER_KEY.test(stripComments(fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8')));
+        });
+      expect(hits).toEqual([PROVIDER]);
+    });
+
+    it('is sent only when the credential is an API key', () => {
+      const source = stripComments(fs.readFileSync(path.join(SRC_ROOT, PROVIDER), 'utf8'));
+      // The header has exactly one construction site, and it is guarded by `apiKeyOf(...)`:
+      // a credential of any other kind cannot reach it.
+      expect(source.match(HEADER_KEY)).toHaveLength(1);
+      const builder = source.slice(source.indexOf('function apiKeyTokenTypeHeader'));
+      expect(builder).toMatch(/apiKeyOf\(credentials\)\s*\?\s*\{\s*tokentype:\s*'API_KEY'\s*\}/);
+    });
   });
 });

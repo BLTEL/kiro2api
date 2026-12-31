@@ -231,7 +231,9 @@ plugin-derived 据此反演(`gptCacheDerivedBreakdown`):按隐藏推理 = 0 解�
 | 头 | accept、accept-encoding | 无这两个;GAR 多 `x-amzn-kiro-client-attribution: kiro-cli`;都带 `connection: keep-alive` |
 | body | 每条 user 带 `envState`、assistant 带 `messageId` | 顶层 `agentMode`、`sess_` id + `rootConversationId`;无 envState / messageId,空集合不发。`origin: KIRO_CLI` 两者相同 |
 
-- 与 KAS 唯一有意的偏离:system 折进首条 user,不造 `assistant:"I will follow these instructions."`(见「注入文本」);KAS 自己的 `You are Kiro…` 人设不发。同一 prompt 下网关与 KAS 的 GAR body 结构逐键一致。
+- body 侧与 KAS 唯一有意的偏离:system 折进首条 user,不造 `assistant:"I will follow these instructions."`(见「注入文本」);KAS 自己的 `You are Kiro…` 人设不发。同一 prompt 下网关与 KAS 的 GAR body 结构逐键一致。
+- 头侧唯一有意的偏离:**`tokentype: API_KEY`**,只在 Kiro API Key 账号的 GAR / InvokeMCP 上发。**来源:参考实现,未抓包验证**——fixture 的 `kas` / `shell` 两个身份都录自设备码登录,没有 API Key 会话的样本,所以这个头的名字、值和适用端点都没有抓包证据,只能靠真实 API Key 账号验证。API Key 做 bearer 时上游要靠它区分凭据类型。唯一构造点 `apiKeyTokenTypeHeader`(`kiro/provider.ts`),判别子是 `apiKeyOf()` 而不是裸读 `authMethod`;别的凭据一个字节都不变。社交登录凭据只换 Bearer,不加任何头。守卫 `test/static/kiro-wire-v3.test.ts` 的「the one allowed deviation」组显式放行这一处并钉死只有这一处。
+- API Key 凭据没有 `expiresAt`,而 `isTokenExpired` 对缺 `expiresAt` 的凭据一律答 `true`:**分流必须在所有过期判断之前**(`acquireContext` 第一行、`forceRefreshToken` 开头),否则它会掉进 OIDC `CreateToken`、因为缺 clientId 永远冷却。守卫 `test/pool/account-api-key.test.ts`。
 - axios 会自动补 `accept` / `accept-encoding`,header 值置 `false` 才压得住(`SUPPRESS_AXIOS_DEFAULTS`)。
 - 交互与非交互是两种客户端身份:非交互(`--no-interactive`)发 `origin: AI_EDITOR`、归因头 `unrecognized`、UA 末尾 `acp-client/kiro-cli-non-interactive`;交互是 `KIRO_CLI`、`kiro-cli`、`acp-client/kiro-cli`。上游按 origin 注入不同的系统前缀、各自缓存。网关流量是交互式 agent,对齐交互身份。
 - 抓包:`scripts/capture-kiro-cli.sh` 在 `script` 伪终端里跑交互式 TUI,stdin 接 keepalive 撑着的管道(TUI 一 EOF 就退出,BSD `script` 不收 FIFO);`--trust-workspace` 只对本次生效。`KIRO_KAS_ENDPOINT` / `KIRO_KAS_CONTROL_PLANE_ENDPOINT` 交互与非交互都认,Rust 外壳靠临时 settings。别用 `KIRO_KAS_SERVER_PATH` 包装器:录出的 UA 是 `KAS/unknown`,不能当画像。

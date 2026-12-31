@@ -13,6 +13,9 @@
  * - Kiro IDE `~/.aws/sso/cache` files: `kiro-auth-token.json` plus the
  *   `<clientIdHash>.json` registration file.
  *
+ * - A Kiro API key: `{ kiroApiKey }` (also `apiKey` / `kiro_api_key` / `api_key`). It is its
+ *   own bearer, so it needs no refresh token and no client registration.
+ *
  * A registration-only object (client id/secret, no refresh token) is merged
  * into the token objects that lack one.
  *
@@ -44,17 +47,31 @@ export function parseImport(text: string, name?: string): ParsedImport {
   const flats: Flat[] = [];
   for (const v of values) collect(v, flats);
 
+  const errors: string[] = [];
+  // API keys are their own bearer, so they come without a refresh token and are read first.
+  const apiKeys = flats.filter((f) => !str(f.refreshToken) && apiKeyField(f));
+  const accounts: NewAccount[] = apiKeys.map((f) => ({
+    name: apiKeys.length > 1 ? str(f.name) : (name ?? str(f.name) ?? str(f.email)),
+    source: 'api-key' as const,
+    credentials: {
+      authMethod: 'api-key' as const,
+      kiroApiKey: apiKeyField(f),
+      region: str(f.region),
+      apiRegion: str(f.apiRegion),
+      profileArn: str(f.profileArn),
+    },
+  }));
+
   const tokens = flats.filter((f) => str(f.refreshToken));
   const registrations = flats.filter(
-    (f) => !str(f.refreshToken) && str(f.clientId) && str(f.clientSecret),
+    (f) => !str(f.refreshToken) && !apiKeyField(f) && str(f.clientId) && str(f.clientSecret),
   );
-  const errors: string[] = [];
   if (tokens.length === 0) {
+    if (accounts.length > 0) return { accounts, errors };
     errors.push('no refreshToken / refresh_token field found in the pasted text');
     return { accounts: [], errors };
   }
 
-  const accounts: NewAccount[] = [];
   tokens.forEach((t, i) => {
     const label = tokens.length > 1 ? `entry ${i + 1}` : 'credential';
     const reg = !str(t.clientId) && registrations.length === 1 ? registrations[0] : undefined;
@@ -105,6 +122,14 @@ export function parseImport(text: string, name?: string): ParsedImport {
     });
   });
   return { accounts, errors };
+}
+
+/**
+ * The Kiro API key in a pasted object, under any of the spellings exporters use
+ * (`camelize` has already turned `kiro_api_key` and `api_key` into these).
+ */
+function apiKeyField(f: Flat): string | undefined {
+  return str(f.kiroApiKey) ?? str(f.apiKey);
 }
 
 const SOCIAL_PROVIDERS = new Set(['google', 'github']);

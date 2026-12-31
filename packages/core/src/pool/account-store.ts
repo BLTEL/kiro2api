@@ -11,8 +11,11 @@ import path from 'node:path';
 import type { KiroCredentials } from '../kiro/model/credentials.js';
 import { getLogger } from '../shared/logger.js';
 
-/** How the account entered the pool. `kiro-cli` keeps its credential in kiro-cli's SQLite. */
-export type AccountSource = 'builder-id' | 'idc' | 'import' | 'kiro-cli';
+/**
+ * How the account entered the pool. `kiro-cli` keeps its credential in kiro-cli's SQLite;
+ * `api-key` holds a Kiro API key, which is its own bearer and is never refreshed.
+ */
+export type AccountSource = 'builder-id' | 'idc' | 'import' | 'kiro-cli' | 'api-key';
 
 export interface AccountStats {
   requests: number;

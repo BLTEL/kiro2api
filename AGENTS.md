@@ -151,7 +151,7 @@ openai/                 OpenAI 兼容层:语义核心复用 claude,只做协议�
 
 ### 请求转换 · 工具(Claude→Kiro)
 
-- **上游 wire 只有 kiro-cli V3(KAS)一套**:target / UA / 头 / body 全取 profile 的 `kas` 身份(GetUsageLimits 走 `shell`),身份是 kiro-cli 交互会话(`origin: KIRO_CLI` 不是 V2 遗留);唯一有意偏离是 system 折叠;别把 V2 的 envState / messageId / REST 路径加回来。守卫 `test/static/kiro-wire-v3.test.ts` + `test/kiro/provider-v3-wire.test.ts`;见 PITFALLS「kiro-cli V3(KAS)的 wire」
+- **上游 wire 只有 kiro-cli V3(KAS)一套**:target / UA / 头 / body 全取 profile 的 `kas` 身份(GetUsageLimits 走 `shell`),身份是 kiro-cli 交互会话(`origin: KIRO_CLI` 不是 V2 遗留);有意偏离只有两处:body 侧 system 折叠、头侧 API Key 账号的 `tokentype: API_KEY`(来源参考实现、未抓包验证,唯一构造点 `apiKeyTokenTypeHeader`);别把 V2 的 envState / messageId / REST 路径加回来。守卫 `test/static/kiro-wire-v3.test.ts` + `test/kiro/provider-v3-wire.test.ts`;见 PITFALLS「kiro-cli V3(KAS)的 wire」
 - **注入文本**:system 没有 wire 通道,`buildSystemPrefix` → `foldSystemIntoFirstUserMessage` 在 Kiro 消息层拼进首条 user;不造任何 assistant 轮次;中途 `role:system` 只走 `foldSystemMessages`;其它 role 400;OpenAI 侧只提升开头的 system / developer。守卫 `test/static/no-fabricated-turns.test.ts` + `converter.test.ts` system 折叠组
 - **core 不发 cachePoint**:Kiro 静默忽略 `cache_control`,`convertTools` 只输出 `{toolSpecification}`
 - **convertTools 剥 tool-search marker**:无 `input_schema` 的 marker 上送会 400,`isToolSearchTool()` 丢掉、忽略 `defer_loading`

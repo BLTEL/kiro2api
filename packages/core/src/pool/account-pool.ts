@@ -99,7 +99,7 @@ import {
   egressUsable,
   isKnownEgress,
 } from '../kiro/egress.js';
-import type { KiroCredentials } from '../kiro/model/credentials.js';
+import { apiKeyOf, type KiroCredentials } from '../kiro/model/credentials.js';
 import type { UsageBreakdown, UsageLimitsResponse } from '../kiro/model/usage-limits.js';
 import { cachedPrefixTokens, type PromptShape } from '../kiro/prompt-cache.js';
 import { ProviderError } from '../kiro/provider-error.js';
@@ -424,6 +424,27 @@ export interface NewAccount {
   credentials: KiroCredentials;
   /** Egress chosen before the account existed (device login); absent = the least used one. */
   egress?: string;
+}
+
+/** A new credential for an account that already exists (`replaceCredentials`). */
+export interface ReplacementCredentials {
+  credentials: KiroCredentials;
+  /** How the new credential was obtained; absent keeps the account's current source. */
+  source?: Exclude<AccountSource, 'kiro-cli'>;
+  /** Start URL of the new login; absent keeps the account's current one. */
+  startUrl?: string;
+}
+
+/**
+ * The new credential was refused before anything changed: it belongs to another person, to
+ * another account in this pool, or the account cannot take one at all. A fault of the request,
+ * not of the upstream, so the admin API answers 400 and the old credential is untouched.
+ */
+export class CredentialRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CredentialRefusedError';
+  }
 }
 
 /** One row of the egress overview on the admin page. */
@@ -984,6 +1005,11 @@ export class AccountPool implements TokenSource {
     return this.#slots.get(id)?.account.name;
   }
 
+  /** The egress of one account (`direct` when unknown or never assigned). */
+  egressOfAccount(id: string): string {
+    return egressOf(this.#slots.get(id)?.account.egress);
+  }
+
   /**
    * Accounts with their current credentials, in a shape `parseImport` reads back
    * (`{ accounts: [{ name, email, startUrl, credentials }] }`). The access token
@@ -1012,14 +1038,15 @@ export class AccountPool implements TokenSource {
    *
    * A refresh token some account already holds (disabled and kiro-cli accounts included; for
    * kiro-cli also the token in its SQLite now) is refused: two accounts refreshing one token
-   * invalidate each other. Nothing is added; the result is `duplicate`, carries the holder's id
-   * and names it. The check is synchronous and runs before the first `await`, so two imports of
-   * one token at the same time cannot both pass it.
+   * invalidate each other. An API key already in the pool is refused the same way — it is one
+   * account's quota either way. Nothing is added; the result is `duplicate`, carries the
+   * holder's id and names it. The check is synchronous and runs before the first `await`, so
+   * two imports of one credential at the same time cannot both pass it.
    */
   async addAccount(
     input: NewAccount,
   ): Promise<{ id: string; verified: boolean; duplicate?: true; error?: string }> {
-    const holder = this.#holderOf(input.credentials.refreshToken);
+    const holder = this.#holderOf(input.credentials);
     if (holder) {
       return {
         id: holder.account.id,
@@ -1067,8 +1094,22 @@ export class AccountPool implements TokenSource {
     }
   }
 
-  /** The account whose current credential has this refresh token. Compared in constant time. */
-  #holderOf(refreshToken: string | undefined): Slot | undefined {
+  /**
+   * The account whose current credential is this one, told by its long-lived secret: the
+   * refresh token, or for an API-key account the key itself (it has no refresh token, so
+   * without this a key pasted twice would become two accounts sharing one quota).
+   * Compared in constant time.
+   */
+  #holderOf(credentials: KiroCredentials): Slot | undefined {
+    const apiKey = apiKeyOf(credentials);
+    if (apiKey) {
+      for (const s of this.#slots.values()) {
+        const held = apiKeyOf(s.manager.credentials());
+        if (held && constantTimeEq(held, apiKey)) return s;
+      }
+      return undefined;
+    }
+    const refreshToken = credentials.refreshToken;
     if (!refreshToken) return undefined;
     for (const s of this.#slots.values()) {
       const held = s.manager.credentials().refreshToken;
@@ -1078,6 +1119,78 @@ export class AccountPool implements TokenSource {
     const onDisk = cli && this.#kiroCliDiskRefreshToken();
     if (onDisk && constantTimeEq(onDisk, refreshToken)) return cli;
     return undefined;
+  }
+
+  /**
+   * Put a new credential on an account that already exists, keeping everything else.
+   *
+   * This is what "log in again" and "paste a new credential" do: the account keeps its id,
+   * name, egress, stats and credit audit, so a re-login after the refresh token was rejected
+   * does not start a new account with an empty history.
+   *
+   * The new credential is proved **before** anything is written: a throwaway
+   * `SingleTokenManager` with no persistence refreshes it and queries the upstream quota, and
+   * the email it answers must be the one this account already knows. A different email means
+   * two people's usage would be counted on one account, so it is refused. Only after both
+   * pass does the slot get rebuilt; until then the old credential is not touched by one byte
+   * (the throwaway manager writes nowhere, so even its refresh cannot leak into the store).
+   *
+   * Refused (nothing changed, `CredentialRefusedError`): the kiro-cli account, whose
+   * credential lives in kiro-cli's own SQLite; a refresh token another pool account already
+   * holds; an email that is not this account's.
+   */
+  async replaceCredentials(id: string, input: ReplacementCredentials): Promise<{ email?: string }> {
+    const slot = this.#slots.get(id);
+    if (!slot) throw new Error(`unknown pool account: ${id}`);
+    if (slot.account.source === KIRO_CLI_ACCOUNT_ID) {
+      throw new CredentialRefusedError(
+        'the kiro-cli account takes its credential from kiro-cli; log in with kiro-cli itself',
+      );
+    }
+    const holder = this.#holderOf(input.credentials);
+    if (holder && holder.account.id !== id) {
+      throw new CredentialRefusedError(
+        `credential already exists in account "${holder.account.name}" (same refresh token); not replaced`,
+      );
+    }
+
+    const source = input.source ?? (slot.account.source as Exclude<AccountSource, 'kiro-cli'>);
+    const startUrl = input.startUrl ?? slot.account.startUrl;
+    const egress = slot.account.egress;
+    const probe = new SingleTokenManager(
+      this.#config,
+      input.credentials,
+      // Writes nowhere and re-reads nothing: a credential that fails verification must leave
+      // both the store and the account's live credential exactly as they were.
+      { save: () => undefined, reload: () => undefined },
+      () => egress,
+      input.credentials.profileArn
+        ? undefined
+        : (token, http) => resolveImportedProfile(token, startUrl, http),
+    );
+    await probe.acquireContext();
+    const usage = await probe.getUsageLimits();
+    const email = usage.userInfo?.email;
+    const known = slot.account.email;
+    if (known && email && known.toLowerCase() !== email.toLowerCase()) {
+      throw new CredentialRefusedError(
+        `the new credential belongs to a different account (expected ${known}); not replaced`,
+      );
+    }
+
+    const account = slot.account;
+    account.credentials = probe.credentials();
+    account.source = source;
+    account.startUrl = startUrl;
+    if (email) account.email = email;
+    const fresh = this.#makeSlot(account, this.#storePersistence(id));
+    this.#slots.set(id, fresh);
+    this.#enable(fresh);
+    this.#store.saveNow();
+    getLogger().info({ msg: 'pool account credential replaced', account: id, source });
+    // Quota, models and the subscription come from the account the credential now points at.
+    await this.refreshAccount(id).catch(() => undefined);
+    return { email: account.email };
   }
 
   /**
@@ -1678,6 +1791,9 @@ export class AccountPool implements TokenSource {
   }
 
   #makeSlot(account: StoredAccount, persistence: CredentialPersistence): Slot {
+    // An imported credential and an API key both arrive without a profileArn; discover it on
+    // the first call. Device logins resolve theirs while logging in.
+    const discoverProfile = account.source === 'import' || account.source === 'api-key';
     return {
       account,
       manager: new SingleTokenManager(
@@ -1685,7 +1801,7 @@ export class AccountPool implements TokenSource {
         account.credentials,
         persistence,
         () => account.egress,
-        account.source === 'import'
+        discoverProfile
           ? (token, http) => resolveImportedProfile(token, account.startUrl, http)
           : undefined,
       ),
