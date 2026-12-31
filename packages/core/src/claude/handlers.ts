@@ -119,7 +119,8 @@ export function createPostMessages(deps: PostMessagesDeps) {
 
     log.info({ msg: 'POST /claude/v1/messages', model: payload.model, ...requestMeta });
 
-    // 会话键:metadata.user_id 里的 session 优先(converter 自己读),没有时才认请求头。
+    // 会话键:metadata.user_id 里的 session 优先,没有时才认请求头;两者由 converter 按同一条规则
+    // 派生(带 x-claude-code-agent-id 时是 subagent 会话)。这里只为请求日志判断有没有。
     const metadataSession =
       typeof payload.metadata?.user_id === 'string'
         ? extractSessionId(payload.metadata.user_id)
@@ -159,7 +160,7 @@ export function createPostMessages(deps: PostMessagesDeps) {
         toolDescriptionMaxLen: deps.toolDescriptionMaxLen,
         toolTextRegistry: rescueRegistry,
         claudeCodeAgentId: typeof agentId === 'string' && agentId ? agentId : undefined,
-        session: headerSession !== undefined ? { key: headerSession } : undefined,
+        headerSessionKey: headerSession,
       });
     } catch (e) {
       if (e instanceof ConversionError) {

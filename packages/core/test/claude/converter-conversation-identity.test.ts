@@ -204,13 +204,20 @@ describe('Messages route: x-claude-code-agent-id reaches the identity mapping', 
 });
 
 describe('Messages route: session headers for clients without metadata.user_id', () => {
+  interface Seen {
+    conversationId: string;
+    rootConversationId?: string;
+    agentMode?: string;
+    hasSession?: boolean;
+  }
+
   async function withApp(
     fn: (
       send: (headers: Record<string, string>, userId?: string) => Promise<void>,
-      seen: { conversationId: string; hasSession?: boolean }[],
+      seen: Seen[],
     ) => Promise<void>,
   ): Promise<void> {
-    const seen: { conversationId: string; hasSession?: boolean }[] = [];
+    const seen: Seen[] = [];
     const contexts: RequestContext[] = [];
     const app = Fastify({ logger: false });
     app.addHook('onRequest', (_request, _reply, done) => {
@@ -224,8 +231,13 @@ describe('Messages route: session headers for clients without metadata.user_id',
           apiKey: 'test-key',
           kiroProvider: {
             callApi: async (body: string) => {
-              const state = JSON.parse(body).conversationState as { conversationId: string };
-              seen.push({ conversationId: state.conversationId });
+              const parsed = JSON.parse(body);
+              const state = parsed.conversationState as Seen;
+              seen.push({
+                conversationId: state.conversationId,
+                rootConversationId: state.rootConversationId,
+                agentMode: parsed.agentMode,
+              });
               return {
                 data: Buffer.concat(completedFrames(buildAssistantResponseFrame('ok'))),
               } as AxiosResponse;
@@ -276,6 +288,19 @@ describe('Messages route: session headers for clients without metadata.user_id',
       expect(withMetadata?.conversationId).toBe(deriveConversationId(SESSION_UUID));
       expect(none?.conversationId).not.toBe(a?.conversationId);
       expect(seen.map((s) => s.hasSession)).toEqual([true, true, true, false]);
+    });
+  });
+
+  it('a header session key with x-claude-code-agent-id maps to a subagent session like metadata', async () => {
+    await withApp(async (send, seen) => {
+      await send({ 'x-session-id': 'client-thread-2' });
+      await send({ 'x-session-id': 'client-thread-2', 'x-claude-code-agent-id': 'agent-7' });
+      const [main, sub] = seen;
+      expect(main?.rootConversationId).toBe(main?.conversationId);
+      expect(main?.agentMode).toBe('vibe');
+      expect(sub?.conversationId).not.toBe(main?.conversationId);
+      expect(sub?.rootConversationId).toBe(main?.conversationId);
+      expect(sub?.agentMode).toBe('general-task-execution');
     });
   });
 

@@ -562,6 +562,12 @@ export interface ConvertRequestOptions {
    * 的 session 一起决定会话:有它 = subagent 会话,见 `resolveConversationIdentity`。
    */
   claudeCodeAgentId?: string;
+  /**
+   * 请求头里的会话键(`x-session-affinity` / `x-session-id` / `session_id`,见 handlers.ts)。
+   * `metadata.user_id` 里没有 session 时当同一种会话键用:有 `claudeCodeAgentId` 时同样派生
+   * subagent 会话。优先级低于 `session` 与 `metadata.user_id`。
+   */
+  headerSessionKey?: string;
 }
 
 /** 一段客户端会话在 kiro-cli 里对应的会话。 */
@@ -657,6 +663,7 @@ function resolveConversationIdentity(
   session: ClientSession | undefined,
   claudeCodeAgentId: string | undefined,
   kasBody: { agentMode: string; subagentAgentMode: string },
+  headerSessionKey?: string,
 ): ConversationIdentity {
   // typeof 守卫:metadata 是宽松类型,客户端可能传非字符串 user_id;直接传给
   // extractSessionId(内部走 String.indexOf)会抛 TypeError —— 非 ConversionError,
@@ -665,13 +672,15 @@ function resolveConversationIdentity(
     typeof req.metadata?.user_id === 'string' ? extractSessionId(req.metadata.user_id) : undefined;
   // Claude Code:metadata 里的 session 即会话键;subagent 与主线程共用它,另带
   // `x-claude-code-agent-id` → 独立会话、root 指主线程(同 Codex 的 thread-id,见 `responsesSession`)。
+  // metadata 里没有 session 时,请求头的会话键走同一条派生。
+  const clientKey = metadataSession ?? headerSessionKey;
   const clientSession =
     session ??
-    (metadataSession === undefined
+    (clientKey === undefined
       ? undefined
       : claudeCodeAgentId
-        ? { key: `${metadataSession}\nagent:${claudeCodeAgentId}`, rootKey: metadataSession }
-        : { key: metadataSession });
+        ? { key: `${clientKey}\nagent:${claudeCodeAgentId}`, rootKey: clientKey }
+        : { key: clientKey });
   const rootKey = clientSession?.rootKey;
   const conversationId =
     clientSession === undefined
@@ -2217,6 +2226,7 @@ export function convertRequest(
     options.session,
     options.claudeCodeAgentId,
     kasBody,
+    options.headerSessionKey,
   );
 
   // 4.5. tool_use id → 调用内容,给多图消息的图例用(prependImageLegend)

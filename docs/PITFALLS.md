@@ -116,7 +116,7 @@ GPT 的缓存折扣按 `conversationId` 给(Claude 按内容寻址、与 id 无�
 | 顶层 `agentMode` | 主会话 `vibe`;`invoke_sub_agent` 的子会话为子 agent 的模式(`general-task-execution`) |
 | subagent | 独立会话:自己的 id 与 acid + 上面的 root / agentMode;结果以父会话的 tool result 返回 |
 
-- 客户端会话键:Chat / Responses 读 `prompt_cache_key`,Messages 读 `metadata.user_id` 里的 session,没有时依次认请求头 `x-session-affinity`、`x-session-id`、`session_id`(`claude/handlers.ts` 的 `SESSION_HEADERS`,值当会话键);都没有时每请求随机,号池靠内容选号留在缓存所在的号上(见「号池调度」)。轮次由消息结构推出(`userTurnKey`:不含 tool_result 的 user 连串算一轮,夹在 tool_result 里的 reminder 不算;键 = 序号 + 本轮输入文本,上下文压缩时不复用旧 id)。
+- 客户端会话键:Chat / Responses 读 `prompt_cache_key`,Messages 读 `metadata.user_id` 里的 session,没有时依次认请求头 `x-session-affinity`、`x-session-id`、`session_id`(`claude/handlers.ts` 的 `SESSION_HEADERS`;值当会话键,与 metadata 的 session 走同一条派生,带 `x-claude-code-agent-id` 时同样映射成 subagent 会话);都没有时每请求随机,号池靠内容选号留在缓存所在的号上(见「号池调度」)。轮次由消息结构推出(`userTurnKey`:不含 tool_result 的 user 连串算一轮,夹在 tool_result 里的 reminder 不算;键 = 序号 + 本轮输入文本,上下文压缩时不复用旧 id)。
 - Codex subagent:父子共用 `prompt_cache_key`,线程身份只在 `thread-id` 头里;与 key 不同的 `thread-id` 按 subagent 会话映射(`responsesSession`)。子线程首个请求冷启动是 KAS 形态的必然,别为省它让父子共用 id。
 - Claude Code subagent:与主线程共用 session,只多带 `x-claude-code-agent-id`;会话键 = session + agent-id,root 指主线程。客户端原始 session id 不上送。
 - Codex 的 `<subagent_notification>` 不开新轮次:它紧跟 `wait` 的工具输出以 user 消息出现,kiro-cli 里同一时刻是 tool result、acid 不变,所以 Responses 适配层把它并进前一条工具结果(只认「整条都是通知 + 前一条是工具输出」);这条约定不进 Messages / Chat 共用的轮次规则。守卫 `test/openai/responses/subagent-notification.test.ts`。
