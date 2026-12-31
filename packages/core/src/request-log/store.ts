@@ -451,6 +451,14 @@ export class RequestLogStore {
     }));
   }
 
+  /** Credits of every request that started at or after `since` (ms), all accounts; 0 when none. */
+  creditsSince(since: number): number {
+    const r = this.#db
+      .prepare('SELECT COALESCE(SUM(credits), 0) AS credits FROM requests WHERE ts >= ?')
+      .get(since) as Row;
+    return Number(r.credits);
+  }
+
   /** Values seen in the log, for the filter dropdowns. */
   facets(): { models: string[]; accounts: { id: string; name: string }[] } {
     const models = this.#db

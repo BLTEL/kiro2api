@@ -9,7 +9,7 @@ import axios from 'axios';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { MODELS } from '../claude/models-catalog.js';
 import { egressHttp, egressIds, markEgressUp } from '../kiro/egress.js';
-import type { AccountPool } from '../pool/account-pool.js';
+import type { AccountPool, AccountView } from '../pool/account-pool.js';
 import type { DeviceLoginManager } from '../pool/device-login.js';
 import { type EgressRegistry, NotFoundError } from '../pool/egress-registry.js';
 import { parseImport } from '../pool/import-credentials.js';
@@ -99,6 +99,35 @@ async function probeEgress(id: string): Promise<EgressProbe> {
   }
 }
 
+const DAY_MS = 86_400_000;
+
+/**
+ * The pool's credit picture for `/status`: per account our count this period against the
+ * upstream one (`auditCredits` in account-pool.ts), and how long the credits left last at
+ * the last 24 hours' rate (request log). `used24h` / `hoursLeft` are left out when unknown:
+ * no request log, or no credits used in 24 hours (no rate to divide by).
+ */
+function creditStatus(accounts: AccountView[], left: number, log: RequestLogStore | undefined) {
+  const used24h = log?.creditsSince(Date.now() - DAY_MS);
+  const hoursLeft = used24h !== undefined && used24h > 0 ? left / (used24h / 24) : undefined;
+  return {
+    left,
+    used24h,
+    hoursLeft,
+    usedElsewhere: accounts.filter((a) => a.audit.usedElsewhere).length,
+    accounts: accounts.map((a) => ({
+      id: a.id,
+      name: a.name,
+      periodCredits: a.audit.periodCredits,
+      upstreamUsed: a.audit.lastCheck?.upstream,
+      baseline: a.audit.baseline,
+      gap: a.audit.lastCheck?.gap,
+      strikes: a.audit.strikes,
+      usedElsewhere: a.audit.usedElsewhere,
+    })),
+  };
+}
+
 function fail(reply: FastifyReply, status: number, error: unknown): FastifyReply {
   return reply
     .status(status)
@@ -143,6 +172,7 @@ export async function registerAdminRoutes(
           cooling: count('cooling'),
           disabled: count('disabled'),
           quota: pool.aggregateQuota(),
+          credit: creditStatus(accounts, pool.creditsLeft(), deps.requestLog),
         };
       });
 

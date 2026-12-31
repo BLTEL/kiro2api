@@ -374,11 +374,12 @@ a { color: var(--accent); }
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>名称</th><th>状态</th><th>额度</th><th>请求 / 失败</th><th>已用 credits</th><th>最近使用</th><th>来源</th><th>出口</th><th class="act">操作</th>
+            <th>名称</th><th>状态</th><th>额度</th><th>请求 / 失败</th><th>已用 credits</th><th>本期对账</th><th>最近使用</th><th>来源</th><th>出口</th><th class="act">操作</th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
+      <p class="hint">本期对账：我方 = 本期网关记到这个号上的 credits，上游 = 上次查额度时上游报的已用（月度加赠送），基线 = 开始对账时上游已有的用量（纳入号池或上游进入新周期时）。差额 = 上游 − 我方 − 基线，按上次查额度时算。差额连续 3 次查额度都不小于 30 和我方本期 10% 中较大的那个，就标「他处在用」，说明这个号可能在别处也在用；差额回落后自动去掉。只提示，不会停用账号。</p>
     </section>
     </div>
   </div>
@@ -431,6 +432,22 @@ a { color: var(--accent); }
     if (sec < 60) return sec + ' 秒';
     if (sec < 3600) return Math.ceil(sec / 60) + ' 分钟';
     return (Math.round(sec / 360) / 10) + ' 小时';
+  }
+
+  function fmtHours(h) {
+    if (h == null) return '—';
+    return (h < 10 ? Math.round(h * 10) / 10 : Math.round(h)).toLocaleString() + ' 小时';
+  }
+  function auditCell(a) {
+    var u = a.audit;
+    if (!u || u.baseline == null) return '<span class="sub" title="查到一次额度后开始对账">未开始</span>';
+    var c = u.lastCheck || {};
+    var gap = c.gap == null ? '-' : (c.gap > 0 ? '+' : '') + fmtNum(c.gap);
+    var tip = '上次查额度时：上游 ' + fmtNum(c.upstream) + ' − 我方 ' + fmtNum(c.ours) + ' − 基线 ' + fmtNum(u.baseline) + ' = ' + gap;
+    return '<div title="' + esc(tip) + '">我方 ' + fmtNum(u.periodCredits) + ' · 上游 ' + fmtNum(c.upstream) + '</div>'
+      + '<div class="sub">基线 ' + fmtNum(u.baseline) + ' · 差额 ' + gap
+      + (!u.usedElsewhere && u.strikes > 0 ? '，连续 ' + u.strikes + '/3 次超线' : '') + '</div>'
+      + (u.usedElsewhere ? '<span class="chip cooling" title="差额连续 3 次超线，这个号可能在别处也在用">他处在用</span>' : '');
   }
 
   function api(method, path, body) {
@@ -502,7 +519,7 @@ a { color: var(--accent); }
     accountsById = {};
     accounts.forEach(function (a) { accountsById[a.id] = a; });
     var tb = $('rows');
-    if (!accounts.length) { tb.innerHTML = '<tr><td colspan="9" class="empty">还没有账号，在上面添加一个。</td></tr>'; return; }
+    if (!accounts.length) { tb.innerHTML = '<tr><td colspan="10" class="empty">还没有账号，在上面添加一个。</td></tr>'; return; }
     tb.innerHTML = accounts.map(function (a) {
       var st = a.status === 'ok' ? (a.quotaCheckFailed ? '<span class="chip cooling">额度查询失败</span>' : '<span class="chip ok">可用</span>')
         : a.status === 'cooling' ? '<span class="chip cooling">冷却中</span><div class="sub">' + esc(a.cooldownReason) + '，' + fmtUntil(a.cooldownUntil) + '后恢复</div>'
@@ -535,7 +552,7 @@ a { color: var(--accent); }
         + '<button class="more" data-act="more" data-id="' + esc(a.id) + '" title="更多操作" aria-haspopup="menu">⋯</button>'
         + '</div>';
       return '<tr><td>' + name + '</td><td>' + st + '</td><td>' + q + '</td><td>' + a.stats.requests + ' / ' + a.stats.failures
-        + '</td><td>' + fmtNum(a.stats.credits) + '</td><td>' + fmtTime(a.stats.lastUsedAt) + '</td><td>' + esc(SOURCE[a.source] || a.source)
+        + '</td><td>' + fmtNum(a.stats.credits) + '</td><td>' + auditCell(a) + '</td><td>' + fmtTime(a.stats.lastUsedAt) + '</td><td>' + esc(SOURCE[a.source] || a.source)
         + (a.region ? '<div class="sub">' + esc(a.region) + '</div>' : '') + '</td><td>' + egressCell(a) + '</td><td class="act">' + acts + '</td></tr>';
     }).join('');
   }
@@ -591,7 +608,9 @@ a { color: var(--accent); }
         + '<span class="stat">总额度 <b>' + fmtNum(s.quota.current) + ' / ' + fmtNum(s.quota.limit) + '</b>'
         + (s.quota.extra && s.quota.extra.limit > 0 ? '<span class="plus">+' + fmtNum(s.quota.extra.limit - s.quota.extra.current) + '</span>' : '')
         + (s.quota.sinceCheck > 0 ? '，查询后已用 <b>' + fmtNum(s.quota.sinceCheck) + '</b>' : '')
-        + '</span>';
+        + '</span>'
+        + '<span class="stat" title="启用账号按上次查额度剩下的月度加赠送积分，减去查询后已用。约可用 = 可用积分 ÷ 最近 24 小时平均每小时用量；24 小时内没有用量时显示 —">可用积分 <b>' + fmtNum(s.credit.left) + '</b>，约可用 <b>' + fmtHours(s.credit.hoursLeft) + '</b></span>'
+        + (s.credit.usedElsewhere > 0 ? '<span class="stat">他处在用 <b style="color:var(--warn)">' + s.credit.usedElsewhere + '</b></span>' : '');
       render(r[1].accounts);
     }).catch(function (e) { if (e.message !== 'unauthorized') setMsg('加载失败：' + e.message); });
   }
