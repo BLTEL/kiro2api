@@ -146,7 +146,10 @@ export function createPostResponses(deps: PostMessagesDeps) {
       requestBody = serializeKiroRequest(kiroRequest);
     } catch (e) {
       log.error({ msg: 'responses serialization failed', error: String(e) });
-      reply.status(500).send(createOpenAiError(`Serialization failed: ${e}`, 'api_error'));
+      // 异常只进日志;响应体用固定中性文案(响应文案中性化)。
+      reply
+        .status(500)
+        .send(createOpenAiError('Service encountered an internal error.', 'api_error'));
       return;
     }
 
