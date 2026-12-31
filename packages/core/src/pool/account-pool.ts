@@ -68,6 +68,14 @@
  * still used up or the query fails, it keeps the account disabled and retries
  * in 5 -> 10 -> 15 min). Accounts disabled by hand have no `autoEnableAt` and
  * are never turned on by the pool; enabling or disabling by hand clears it.
+ *
+ * ## Credit audit: used somewhere else?
+ *
+ * Next to the upstream quota the pool keeps its own count of the credits billed per account
+ * in the current upstream period, and compares the two after every successful quota query
+ * (`auditCredits`). A gap the upstream reports beyond what this pool billed, three queries in
+ * a row, marks the account as used elsewhere. The mark is shown on the admin page only; it
+ * never disables an account or changes selection.
  */
 
 import type { LoadedCredentials } from '../kiro/credentials-loader.js';
@@ -101,7 +109,9 @@ import { noteAccountAttempt, noteThrottleWait } from '../shared/request-log.js';
 import {
   type AccountSource,
   type AccountStore,
+  type CreditAudit,
   type ExtraQuota,
+  emptyAudit,
   emptyStats,
   newAccountId,
   type StoredAccount,
@@ -176,6 +186,62 @@ function quotaEstimateExhausted(q: StoredAccount['quota'], now = Date.now()): bo
 }
 
 const QUOTA_DISABLED_REASON = 'quota used up (monthly plan and extra credits)';
+
+const AUDIT = {
+  /** A gap counts when it reaches the larger of these: credits, or a share of our own count. */
+  minGap: 30,
+  gapShare: 0.1,
+  /** Quota queries in a row with such a gap before the account is marked. */
+  strikes: 3,
+};
+
+/**
+ * Compare our credit count with a fresh upstream quota snapshot; returns whether the
+ * used-elsewhere mark was set or cleared by this query.
+ *
+ * gap = upstream used − our count this period − baseline (upstream usage already there when
+ * counting started). Upstream used = monthly plan usage + active extra grants' usage, since a
+ * request may be billed to either. A query is over the line when gap ≥ max(30, 10 % of our
+ * count); 3 in a row set the mark, one under the line clears it.
+ *
+ * A period is one upstream quota cycle, told apart by `quota.resetsAt` (upstream
+ * `nextDateReset`, which moves to the next reset when the cycle rolls over). On the first
+ * query, or when the reset time changes, counting restarts: our count goes to 0 and the
+ * baseline to the upstream usage now. Credits billed between the rollover and that query are
+ * then in the baseline, so a rollover is never taken for use elsewhere. Without a reset time
+ * from the upstream the period never changes.
+ */
+export function auditCredits(
+  audit: CreditAudit,
+  quota: NonNullable<StoredAccount['quota']>,
+  now: number,
+): 'marked' | 'cleared' | undefined {
+  const upstream = quota.current + (quota.extra?.current ?? 0);
+  const at = new Date(now).toISOString();
+  if (audit.baseline === undefined || audit.periodResetsAt !== quota.resetsAt) {
+    const wasMarked = audit.usedElsewhere;
+    audit.periodCredits = 0;
+    audit.baseline = upstream;
+    audit.periodResetsAt = quota.resetsAt;
+    audit.lastCheck = { upstream, ours: 0, gap: 0, at };
+    audit.strikes = 0;
+    audit.usedElsewhere = false;
+    return wasMarked ? 'cleared' : undefined;
+  }
+  const ours = audit.periodCredits;
+  const gap = upstream - ours - audit.baseline;
+  audit.lastCheck = { upstream, ours, gap, at };
+  if (gap >= Math.max(AUDIT.minGap, ours * AUDIT.gapShare)) {
+    audit.strikes++;
+    if (audit.strikes < AUDIT.strikes || audit.usedElsewhere) return undefined;
+    audit.usedElsewhere = true;
+    return 'marked';
+  }
+  audit.strikes = 0;
+  if (!audit.usedElsewhere) return undefined;
+  audit.usedElsewhere = false;
+  return 'cleared';
+}
 
 const KIRO_CLI_ACCOUNT_ID = 'kiro-cli';
 const AFFINITY_TTL_MS = 6 * 3_600_000;
@@ -277,6 +343,8 @@ export interface AccountView {
   /** Set while the account's egress is out of rotation after a connection failure. */
   egressDownUntil?: string;
   stats: StoredAccount['stats'];
+  /** Our credit count against the upstream one this period (see `auditCredits`). */
+  audit: CreditAudit;
 }
 
 export interface NewAccount {
@@ -569,6 +637,8 @@ export class AccountPool implements TokenSource {
     const slot = this.#slots.get(accountId);
     if (!slot || !Number.isFinite(credits)) return;
     slot.account.stats.credits += credits;
+    slot.account.audit ??= emptyAudit();
+    slot.account.audit.periodCredits += credits;
     const q = slot.account.quota;
     if (q) q.sinceCheck = (q.sinceCheck ?? 0) + credits;
     this.#store.scheduleSave();
@@ -655,6 +725,22 @@ export class AccountPool implements TokenSource {
     return { limit, current, extra, sinceCheck };
   }
 
+  /**
+   * Credits the enabled accounts have left by their last upstream snapshots: the monthly plan
+   * plus the active extra grants, minus what was billed since each snapshot, never below 0
+   * per account. Accounts never queried count 0.
+   */
+  creditsLeft(now = Date.now()): number {
+    let left = 0;
+    for (const s of this.#slots.values()) {
+      const q = s.account.quota;
+      if (!s.account.enabled || !q) continue;
+      const plan = Math.max(0, q.limit - q.current);
+      left += Math.max(0, plan + extraLeft(q, now) - (q.sinceCheck ?? 0));
+    }
+    return left;
+  }
+
   // ==========================================================================
   // Admin operations
   // ==========================================================================
@@ -698,6 +784,7 @@ export class AccountPool implements TokenSource {
         egress: egressOf(s.account.egress),
         egressDownUntil: downIso(egressOf(s.account.egress), now),
         stats: s.account.stats,
+        audit: s.account.audit ?? emptyAudit(),
       };
     });
   }
@@ -856,6 +943,7 @@ export class AccountPool implements TokenSource {
             ? this.leastUsedEgress()
             : undefined,
       stats: emptyStats(),
+      audit: emptyAudit(),
     };
     this.#store.add(account);
     const slot = this.#makeSlot(account, this.#storePersistence(id));
@@ -984,6 +1072,7 @@ export class AccountPool implements TokenSource {
       ...(resetAt > 0 ? { resetsAt: new Date(resetAt).toISOString() } : {}),
     };
     slot.account.quota = quota;
+    this.#audit(slot, quota, now);
     const before = slot.account.name;
     if (raw.userInfo?.email) {
       slot.account.email = raw.userInfo.email;
@@ -1035,6 +1124,26 @@ export class AccountPool implements TokenSource {
     this.#store.saveNow();
     if (slot.account.name !== before) this.#emitRename(slot, before);
     return quota;
+  }
+
+  /** Run the credit audit on a fresh quota snapshot and log when the mark changes. */
+  #audit(slot: Slot, quota: NonNullable<StoredAccount['quota']>, now: number): void {
+    slot.account.audit ??= emptyAudit();
+    const audit = slot.account.audit;
+    const change = auditCredits(audit, quota, now);
+    if (!change) return;
+    const fields = {
+      account: slot.account.id,
+      gap: audit.lastCheck?.gap,
+      upstream: audit.lastCheck?.upstream,
+      ours: audit.lastCheck?.ours,
+      baseline: audit.baseline,
+    };
+    if (change === 'marked') {
+      getLogger().warn({ msg: 'pool account credits used elsewhere', ...fields });
+    } else {
+      getLogger().info({ msg: 'pool account credit audit mark cleared', ...fields });
+    }
   }
 
   /** Refresh every enabled account once (startup self-check). */
@@ -1448,6 +1557,7 @@ export class AccountPool implements TokenSource {
         source: 'kiro-cli',
         credentials: {},
         stats: emptyStats(),
+        audit: emptyAudit(),
       };
       this.#store.add(account);
     }

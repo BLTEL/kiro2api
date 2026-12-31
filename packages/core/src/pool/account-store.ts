@@ -43,6 +43,29 @@ export interface AccountQuota {
   resetsAt?: string;
 }
 
+/**
+ * Our own credit count next to the upstream one, to spot an account that is also used
+ * somewhere else (`auditCredits` in account-pool.ts). A period is one upstream quota cycle,
+ * told apart by its reset time (`quota.resetsAt`, the upstream `nextDateReset`).
+ */
+export interface CreditAudit {
+  /** Credits billed here in the current period, counted from when counting started. */
+  periodCredits: number;
+  /**
+   * Upstream usage the account already had when counting started: when it joined the pool
+   * (its first successful quota query), or when a new period began. Absent = not started.
+   */
+  baseline?: number;
+  /** `quota.resetsAt` of the period being counted; absent when the upstream gave none. */
+  periodResetsAt?: string;
+  /** The last quota query: upstream usage, our count then, and gap = upstream − ours − baseline. */
+  lastCheck?: { upstream: number; ours: number; gap: number; at: string };
+  /** Quota queries in a row whose gap reached the threshold. */
+  strikes: number;
+  /** Set after 3 strikes in a row, cleared when the gap falls back. Shown only, never disables. */
+  usedElsewhere: boolean;
+}
+
 export interface StoredAccount {
   id: string;
   name: string;
@@ -71,6 +94,8 @@ export interface StoredAccount {
    */
   egress?: string;
   stats: AccountStats;
+  /** Absent in accounts.json written before the audit existed; `load()` fills the defaults. */
+  audit?: CreditAudit;
 }
 
 interface StoreFile {
@@ -86,6 +111,10 @@ export function newAccountId(): string {
 
 export function emptyStats(): AccountStats {
   return { requests: 0, failures: 0, credits: 0 };
+}
+
+export function emptyAudit(): CreditAudit {
+  return { periodCredits: 0, strikes: 0, usedElsewhere: false };
 }
 
 export class AccountStore {
@@ -106,7 +135,11 @@ export class AccountStore {
     if (!Array.isArray(raw.accounts)) {
       throw new Error(`accounts file ${this.filePath} has no "accounts" array`);
     }
-    this.#accounts = raw.accounts.map((a) => ({ ...a, stats: { ...emptyStats(), ...a.stats } }));
+    this.#accounts = raw.accounts.map((a) => ({
+      ...a,
+      stats: { ...emptyStats(), ...a.stats },
+      audit: { ...emptyAudit(), ...a.audit },
+    }));
   }
 
   list(): readonly StoredAccount[] {
