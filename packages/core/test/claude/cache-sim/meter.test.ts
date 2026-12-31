@@ -72,7 +72,7 @@ describe('作用域', () => {
 
 describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆盖量', () => {
   it('首轮无命中、写入系统提示那一段;提交后次轮整段命中', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const first = snapshot(body(1));
     expect(first.hit).toBeUndefined();
     expect(first.split.cacheReadTokens).toBe(0);
@@ -86,14 +86,14 @@ describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆�
   });
 
   it('不提交就不写:失败的那一轮之后仍然读不到', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     snapshot(body(1));
     expect(snapshot(body(3)).hit).toBeUndefined();
     expect(cacheSimLedgerSize()).toBe(0);
   });
 
   it('提交是幂等的', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const first = snapshot(body(1));
     commitCacheSimSnapshot(first);
     const size = cacheSimLedgerSize();
@@ -105,14 +105,14 @@ describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆�
 
 describe('验收:两个 Key 的缓存不串;过期后不命中', () => {
   it('A 写进去的,B 读不到', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     commitCacheSimSnapshot(snapshot(body(1), cacheSimScope('aaa')));
     expect(snapshot(body(3), cacheSimScope('bbb')).hit).toBeUndefined();
     expect(snapshot(body(3), cacheSimScope('aaa')).hit).toBeDefined();
   });
 
   it('过期的条目不命中', () => {
-    initCacheSim({ enabled: true, ttlFloorS: 0 });
+    initCacheSim({ mode: 'prefix', ttlFloorS: 0 });
     commitCacheSimSnapshot(snapshot(body(1)));
     // 5m 声明 + floor 0 → 5 分钟有效期。
     __testing__.advance(5 * 60_000 + 1);
@@ -120,7 +120,7 @@ describe('验收:两个 Key 的缓存不串;过期后不命中', () => {
   });
 
   it('有效期取「声明的 TTL」和 floor 里大的那个', () => {
-    initCacheSim({ enabled: true, ttlFloorS: 3600 });
+    initCacheSim({ mode: 'prefix', ttlFloorS: 3600 });
     commitCacheSimSnapshot(snapshot(body(1)));
     __testing__.advance(5 * 60_000 + 1);
     expect(snapshot(body(3)).hit).toBeDefined();
@@ -129,7 +129,7 @@ describe('验收:两个 Key 的缓存不串;过期后不命中', () => {
   });
 
   it('命中就续期,和 Anthropic 一样读一次续一次', () => {
-    initCacheSim({ enabled: true, ttlFloorS: 0 });
+    initCacheSim({ mode: 'prefix', ttlFloorS: 0 });
     commitCacheSimSnapshot(snapshot(body(1)));
     for (let i = 0; i < 5; i++) {
       __testing__.advance(4 * 60_000);
@@ -140,7 +140,7 @@ describe('验收:两个 Key 的缓存不串;过期后不命中', () => {
   });
 
   it('只读查询不续期:冻结查过之后不提交,条目照常到期', () => {
-    initCacheSim({ enabled: true, ttlFloorS: 0 });
+    initCacheSim({ mode: 'prefix', ttlFloorS: 0 });
     commitCacheSimSnapshot(snapshot(body(1)));
     __testing__.advance(4 * 60_000);
     expect(snapshot(body(3)).hit).toBeDefined();
@@ -151,7 +151,7 @@ describe('验收:两个 Key 的缓存不串;过期后不命中', () => {
 
 describe('容量', () => {
   it('超出上限时按最后命中时间淘汰,最久没命中的先走', () => {
-    initCacheSim({ enabled: true, maxEntries: 4 });
+    initCacheSim({ mode: 'prefix', maxEntries: 4 });
     const written: string[] = [];
     for (let i = 0; i < 6; i++) {
       const snap = snapshot(body(1, i % 2 === 0 ? '5m' : '1h'), `client-key:k${i}`);
@@ -168,7 +168,7 @@ describe('容量', () => {
 describe('落盘', () => {
   it('写出的文件权限 0600,只有哈希和数字,没有请求内容', () => {
     const file = path.join(tempDir(), 'cache-sim.json');
-    initCacheSim({ enabled: true, file });
+    initCacheSim({ mode: 'prefix', file });
     commitCacheSimSnapshot(snapshot(body(1)));
     closeCacheSim();
 
@@ -180,30 +180,30 @@ describe('落盘', () => {
 
   it('验收:重启后读回未过期的条目', () => {
     const file = path.join(tempDir(), 'cache-sim.json');
-    initCacheSim({ enabled: true, file });
+    initCacheSim({ mode: 'prefix', file });
     commitCacheSimSnapshot(snapshot(body(1)));
     closeCacheSim();
 
-    initCacheSim({ enabled: true, file });
+    initCacheSim({ mode: 'prefix', file });
     expect(cacheSimLedgerSize()).toBe(1);
     expect(snapshot(body(3)).hit).toBeDefined();
   });
 
   it('启动时丢掉已过期的条目', () => {
     const file = path.join(tempDir(), 'cache-sim.json');
-    initCacheSim({ enabled: true, file, ttlFloorS: 0 });
+    initCacheSim({ mode: 'prefix', file, ttlFloorS: 0 });
     commitCacheSimSnapshot(snapshot(body(1)));
     closeCacheSim();
 
     __testing__.advance(5 * 60_000 + 1);
-    initCacheSim({ enabled: true, file, ttlFloorS: 0 });
+    initCacheSim({ mode: 'prefix', file, ttlFloorS: 0 });
     expect(cacheSimLedgerSize()).toBe(0);
   });
 
   it('文件损坏时不崩:打 warn、把坏文件改名留存、从空账本开始', () => {
     const file = path.join(tempDir(), 'cache-sim.json');
     fs.writeFileSync(file, '{ this is not json');
-    expect(() => initCacheSim({ enabled: true, file })).not.toThrow();
+    expect(() => initCacheSim({ mode: 'prefix', file })).not.toThrow();
     expect(cacheSimLedgerSize()).toBe(0);
     const kept = fs.readdirSync(path.dirname(file)).filter((n) => n.includes('corrupt'));
     expect(kept).toHaveLength(1);
@@ -213,9 +213,9 @@ describe('落盘', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).entries).toHaveLength(1);
   });
 
-  it('开关关闭时不建账本、不读写文件', () => {
+  it('模式为 off 时不建账本、不读写文件', () => {
     const file = path.join(tempDir(), 'cache-sim.json');
-    initCacheSim({ enabled: false, file });
+    initCacheSim({ mode: 'off', file });
     expect(buildCacheSimSnapshot(body(1), 'system')).toBeUndefined();
     closeCacheSim();
     expect(fs.existsSync(file)).toBe(false);
@@ -286,7 +286,7 @@ describe('按模拟比例重新分配网关的 prompt 总量', () => {
 
 describe('cache_creation 按声明的 TTL 拆 5m / 1h', () => {
   it('一个 1h 断点 + 一个 5m 断点,各自覆盖的那段分别记账', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const snap = snapshot({
       model: MODEL,
       max_tokens: 64,
@@ -311,7 +311,7 @@ describe('cache_creation 按声明的 TTL 拆 5m / 1h', () => {
   });
 
   it('只有 5m 断点时 1h 为 0', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const scaled = scaleCacheSimSplit(snapshot(body(1)), 10_000);
     expect(scaled.cacheCreation.ephemeral1h).toBe(0);
     expect(scaled.cacheCreation.ephemeral5m).toBe(scaled.cacheWriteTokens);
@@ -320,14 +320,14 @@ describe('cache_creation 按声明的 TTL 拆 5m / 1h', () => {
 
 describe('profile 返回 skip 时不模拟', () => {
   it('非 Claude 模型 / 坏请求体都拿不到快照', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     expect(buildCacheSimSnapshot({ ...body(1), model: 'gpt-5.6-sol' }, 'system')).toBeUndefined();
     expect(buildCacheSimSnapshot({ model: MODEL }, 'system')).toBeUndefined();
   });
 
   it('skip 的原因能拿到,供请求日志记一列', () => {
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     expect(__testing__.planReason({ ...body(1), model: 'gpt-5.6-sol' })).toBe('unsupported_model');
-    expect(__testing__.planReason(body(1))).toBe('on');
+    expect(__testing__.planReason(body(1))).toBe('prefix');
   });
 });

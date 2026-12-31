@@ -108,8 +108,8 @@ async function streamUsages(res: Response): Promise<{ start: Usage; delta: Usage
 /** 去掉每次都不同的消息 id,好做逐字节比较。 */
 const normalize = (text: string) => text.replaceAll(/msg_[0-9a-f]{32}/g, 'msg_X');
 
-describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
-  it('流式:未初始化 与 显式关闭 两次响应逐字节相同,且不建账本文件', async () => {
+describe('验收:模式为 off 时 wire 字节和现在完全一样', () => {
+  it('流式:未初始化 与 显式 off 两次响应逐字节相同,且不建账本文件', async () => {
     await start();
     const file = path.join(tempDir(), 'cache-sim.json');
 
@@ -118,7 +118,7 @@ describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
       (await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, body(true)))).body,
     );
 
-    initCacheSim({ enabled: false, file });
+    initCacheSim({ mode: 'off', file });
     const off = normalize(
       (await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, body(true)))).body,
     );
@@ -127,9 +127,9 @@ describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it('流式:关闭时 usage 的键集就是历史上那四个,没有 cache_creation', async () => {
+  it('流式:off 时 usage 的键集就是历史上那四个,没有 cache_creation', async () => {
     await start();
-    initCacheSim({ enabled: false });
+    initCacheSim({ mode: 'off' });
     const { start: s, delta } = await streamUsages(
       await post('/claude/v1/messages', SYSTEM_KEY, body(true)),
     );
@@ -142,12 +142,12 @@ describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
     ]);
   });
 
-  it('非流式:未初始化 与 显式关闭 两次响应体相同', async () => {
+  it('非流式:未初始化 与 显式 off 两次响应体相同', async () => {
     await start();
     const pristine = normalize(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     );
-    initCacheSim({ enabled: false });
+    initCacheSim({ mode: 'off' });
     const off = normalize(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     );
@@ -159,7 +159,7 @@ describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
     const off = normalize(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     );
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const on = normalize(await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text());
     expect(on).not.toBe(off);
     expect(JSON.parse(on).usage).toHaveProperty('cache_creation');
@@ -169,7 +169,7 @@ describe('验收:开关关闭时 wire 字节和现在完全一样', () => {
 describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆盖量', () => {
   it('流式两轮:首轮只写、次轮整段读', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
 
     const first = await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, body(true)));
     expect(first.delta.cache_read_input_tokens).toBe(0);
@@ -184,7 +184,7 @@ describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆�
 
   it('非流式两轮同理', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const first = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     );
@@ -200,7 +200,7 @@ describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆�
 
   it('三项之和等于网关自己的 prompt 总量,一个 token 不多不少', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const off = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false, 3))).text(),
     );
@@ -223,7 +223,7 @@ describe('验收:同一 Key 首轮读取为 0,次轮读取等于上一轮的覆�
 describe('验收:`message_start` 和 `message_delta` 里为 0 的字段位置一致', () => {
   it('首轮(只写)两处同为「读 0、写非 0」', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const { start: s, delta } = await streamUsages(
       await post('/claude/v1/messages', SYSTEM_KEY, body(true)),
     );
@@ -236,7 +236,7 @@ describe('验收:`message_start` 和 `message_delta` 里为 0 的字段位置一
 
   it('次轮(只读)两处同为「读非 0、写 0」', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(true));
     const { start: s, delta } = await streamUsages(
       await post('/claude/v1/messages', SYSTEM_KEY, body(true, 3)),
@@ -250,7 +250,7 @@ describe('验收:`message_start` 和 `message_delta` 里为 0 的字段位置一
 
   it('`input_tokens` 两处都 ≥ 1,不会被 message_start 顶成估算整段', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const { start: s, delta } = await streamUsages(
       await post('/claude/v1/messages', SYSTEM_KEY, body(true, 3)),
     );
@@ -278,14 +278,14 @@ describe('验收:失败、断连、空流都不提交', () => {
             ]
           : framesWithMetering(metering(0.2)),
     });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(true));
     expect(await readsOnNextTurn()).toBe(false);
   });
 
   it('空流 → 不提交', async () => {
     await start({ upstream: () => [] });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const res = await post('/claude/v1/messages', SYSTEM_KEY, body(true));
     expect(res.status).toBe(503);
     expect(await readsOnNextTurn()).toBe(false);
@@ -299,7 +299,7 @@ describe('验收:失败、断连、空流都不提交', () => {
       ],
       delayMs: 60,
     });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const controller = new AbortController();
     const pending = fetch(`${base}/claude/v1/messages`, {
       method: 'POST',
@@ -316,7 +316,7 @@ describe('验收:失败、断连、空流都不提交', () => {
 
   it('成功收尾 → 提交(对照组)', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(true));
     expect(await readsOnNextTurn()).toBe(true);
   });
@@ -325,7 +325,7 @@ describe('验收:失败、断连、空流都不提交', () => {
 describe('验收:两个 Key 的缓存不串', () => {
   it('A 写进去的,B 读不到;A 自己读得到', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const a = h?.store?.create({ name: 'a' });
     const b = h?.store?.create({ name: 'b' });
     if (!a || !b) throw new Error('no store');
@@ -343,7 +343,7 @@ describe('验收:两个 Key 的缓存不串', () => {
 
   it('系统 Key 和客户端 Key 也互不相通', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const k = h?.store?.create({ name: 'k' });
     if (!k) throw new Error('no store');
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(false));
@@ -357,7 +357,7 @@ describe('验收:两个 Key 的缓存不串', () => {
 describe('`/api/claude` 镜像同样模拟', () => {
   it('镜像端点上 usage 带模拟值和 cache_creation', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const res = await post('/api/claude/v1/messages', SYSTEM_KEY, body(false));
     const usage = JSON.parse(await res.text()).usage;
     expect(usage.cache_creation_input_tokens).toBeGreaterThan(0);
@@ -366,7 +366,7 @@ describe('`/api/claude` 镜像同样模拟', () => {
 
   it('镜像和完整端点共用同一个账本:在 /claude 写的,/api/claude 读得到', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(false));
     const usage = JSON.parse(
       await (await post('/api/claude/v1/messages', SYSTEM_KEY, body(false, 3))).text(),
@@ -390,7 +390,7 @@ describe('cache_creation 的 5m / 1h 拆分', () => {
 
   it('两段写入分别落到 1h 和 5m,之和等于 cache_creation_input_tokens', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, twoTtls(false))).text(),
     ).usage;
@@ -404,7 +404,7 @@ describe('cache_creation 的 5m / 1h 拆分', () => {
 
   it('只有 5m 断点时 1h 为 0', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     ).usage;
@@ -414,7 +414,7 @@ describe('cache_creation 的 5m / 1h 拆分', () => {
 
   it('流式的 message_delta 也带 cache_creation', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const { delta } = await streamUsages(
       await post('/claude/v1/messages', SYSTEM_KEY, twoTtls(true)),
     );
@@ -425,7 +425,7 @@ describe('cache_creation 的 5m / 1h 拆分', () => {
 describe('插件覆写优先于模拟值', () => {
   it('derived 式的标准字段覆写盖过模拟值', async () => {
     await start({ overridePlugin: { input: 11, read: 22, write: 33 } });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     ).usage;
@@ -436,7 +436,7 @@ describe('插件覆写优先于模拟值', () => {
 
   it('只覆写一个字段时,其它字段仍是模拟值', async () => {
     await start({ overridePlugin: { read: 22 } });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     ).usage;
@@ -452,9 +452,9 @@ describe('请求日志的 billed_* 列', () => {
     return h?.entries.at(-1);
   }
 
-  it('验收:开关关闭时也有值,记的是 wire 上实际发出的数', async () => {
+  it('验收:模式为 off 时也有值,记的是 wire 上实际发出的数', async () => {
     await start();
-    initCacheSim({ enabled: false });
+    initCacheSim({ mode: 'off' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     ).usage;
@@ -468,7 +468,7 @@ describe('请求日志的 billed_* 列', () => {
 
   it('开着时 billed_* 是模拟值,原有四列仍是精确数', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     const usage = JSON.parse(
       await (await post('/claude/v1/messages', SYSTEM_KEY, body(false))).text(),
     ).usage;
@@ -477,12 +477,12 @@ describe('请求日志的 billed_* 列', () => {
     expect(row?.billedCacheWriteTokens).toBeGreaterThan(0);
     // 精确记账那一侧没有缓存拆分(测试里上游是脚本,没走 RetryExecutor)。
     expect(row?.cacheWriteTokens ?? 0).toBe(0);
-    expect(row?.cacheSim).toBe('on');
+    expect(row?.cacheSim).toBe('prefix');
   });
 
   it('不模拟的请求记下原因', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, {
       model: MODEL,
       max_tokens: 64,
@@ -505,7 +505,7 @@ describe('空流重试不重算', () => {
       },
       emptyStreamRetries: 2,
     });
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     // 先让账本里有一条,这样「重算」和「用冻结值」会给出不同答案。
     const { delta } = await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, body(true)));
     expect(calls).toBe(2);
@@ -514,10 +514,140 @@ describe('空流重试不重算', () => {
   });
 });
 
+describe('fixed_ratio 模式接上 wire', () => {
+  /** 四个 usage 字段 + cache_creation,从非流式响应里取。 */
+  async function usageOf(b: unknown): Promise<Usage> {
+    return JSON.parse(await postRead('/claude/v1/messages', SYSTEM_KEY, b)).usage;
+  }
+
+  it('input 恒为 2,其余按比例分,三项之和等于网关的 prompt 总量', async () => {
+    await start();
+    initCacheSim({ mode: 'off' });
+    const off = await usageOf(body(false, 3));
+    const total =
+      (off.input_tokens as number) +
+      (off.cache_read_input_tokens as number) +
+      (off.cache_creation_input_tokens as number);
+
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const on = await usageOf(body(false, 3));
+    expect(on.input_tokens).toBe(2);
+    const rest = total - 2;
+    expect(on.cache_read_input_tokens).toBe(Math.floor(rest * 0.8));
+    expect(on.cache_creation_input_tokens).toBe(rest - Math.floor(rest * 0.8));
+  });
+
+  it('写入全归 5m,1h 恒为 0', async () => {
+    await start();
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const usage = await usageOf(body(false, 3));
+    const creation = usage.cache_creation as Record<string, number>;
+    expect(creation.ephemeral_1h_input_tokens).toBe(0);
+    expect(creation.ephemeral_5m_input_tokens).toBe(usage.cache_creation_input_tokens);
+  });
+
+  it('客户端带不带 cache_control,结果一样', async () => {
+    await start();
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const bare = {
+      model: MODEL,
+      max_tokens: 64,
+      system: [{ type: 'text', text: LONG }],
+      messages: [{ role: 'user', content: LONG }],
+    };
+    const marked = {
+      ...bare,
+      system: [{ type: 'text', text: LONG, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+    };
+    expect(await usageOf(bare)).toEqual(await usageOf(marked));
+  });
+
+  it('连续两轮给出同样的拆分:不看账本,所以没有「首轮 / 次轮」之分', async () => {
+    await start();
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const first = await usageOf(body(false));
+    const second = await usageOf(body(false));
+    expect(second).toEqual(first);
+    expect(first.cache_read_input_tokens).toBeGreaterThan(0);
+  });
+
+  it('不建账本文件', async () => {
+    await start();
+    const file = path.join(tempDir(), 'cache-sim.json');
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8, file });
+    await postRead('/claude/v1/messages', SYSTEM_KEY, body(false));
+    closeCacheSim();
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it('message_start 与 message_delta 形状一致,两处 input 都是 2', async () => {
+    await start();
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const { start: s, delta } = await streamUsages(
+      await post('/claude/v1/messages', SYSTEM_KEY, body(true, 3)),
+    );
+    expect(s.input_tokens).toBe(2);
+    expect(delta.input_tokens).toBe(2);
+    for (const field of ['cache_read_input_tokens', 'cache_creation_input_tokens'] as const) {
+      expect(s[field] === 0, `message_start.${field}`).toBe(delta[field] === 0);
+    }
+    expect((s.cache_creation as Record<string, number>).ephemeral_1h_input_tokens).toBe(0);
+    expect((delta.cache_creation as Record<string, number>).ephemeral_1h_input_tokens).toBe(0);
+  });
+
+  it('插件覆写仍然优先', async () => {
+    await start({ overridePlugin: { input: 11, read: 22, write: 33 } });
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const usage = await usageOf(body(false));
+    expect(usage.input_tokens).toBe(11);
+    expect(usage.cache_read_input_tokens).toBe(22);
+    expect(usage.cache_creation_input_tokens).toBe(33);
+  });
+
+  it('请求日志:cache_sim 记 fixed_ratio,billed_* 是合成值', async () => {
+    const app = await start();
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const usage = await usageOf(body(false));
+    const row = app.entries.at(-1);
+    expect(row?.cacheSim).toBe('fixed_ratio');
+    expect(row?.billedInputTokens).toBe(2);
+    expect(row?.billedCacheReadTokens).toBe(usage.cache_read_input_tokens);
+    // 精确记账那一侧不受影响。
+    expect(row?.cacheReadTokens ?? 0).toBe(0);
+  });
+});
+
+describe('两种模式的对照(同一个两轮对话)', () => {
+  it('prefix 看 cache_control 分首轮 / 次轮,fixed_ratio 每轮同一比例', async () => {
+    await start();
+    const twoTurns = async (): Promise<Usage[]> => [
+      JSON.parse(await postRead('/claude/v1/messages', SYSTEM_KEY, body(false))).usage,
+      JSON.parse(await postRead('/claude/v1/messages', SYSTEM_KEY, body(false, 3))).usage,
+    ];
+
+    initCacheSim({ mode: 'prefix' });
+    const [p1, p2] = await twoTurns();
+    // prefix:首轮只写、次轮只读。
+    expect(p1?.cache_read_input_tokens).toBe(0);
+    expect(p1?.cache_creation_input_tokens).toBeGreaterThan(0);
+    expect(p2?.cache_read_input_tokens).toBeGreaterThan(0);
+    expect(p2?.cache_creation_input_tokens).toBe(0);
+
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const [f1, f2] = await twoTurns();
+    // fixed_ratio:两轮都是 input 2 + 80% 读 + 20% 写,首轮就报命中。
+    for (const [i, usage] of [f1, f2].entries()) {
+      expect(usage?.input_tokens, `第 ${i + 1} 轮`).toBe(2);
+      expect(usage?.cache_read_input_tokens).toBeGreaterThan(0);
+      expect(usage?.cache_creation_input_tokens).toBeGreaterThan(0);
+    }
+  });
+});
+
 describe('直接用账本确认提交语义', () => {
   it('手工冻结 + 提交 与 走链路一轮,得到的命中一致', async () => {
     await start();
-    initCacheSim({ enabled: true });
+    initCacheSim({ mode: 'prefix' });
     await postRead('/claude/v1/messages', SYSTEM_KEY, body(false));
     const snap = buildCacheSimSnapshot(body(false, 3), 'system');
     expect(snap?.hit).toBeDefined();

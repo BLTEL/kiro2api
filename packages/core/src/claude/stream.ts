@@ -17,7 +17,13 @@ import { getLogger } from '../shared/logger.js';
 import { getRequestContext } from '../shared/request-context.js';
 import { noteFirstToken, noteRequestLog } from '../shared/request-log.js';
 import { countUpstreamTokens, hiddenReasoningTokens, TokenTally } from '../token.js';
-import { type CacheSimUsage, requestCacheSim, scaleCacheSimSplit } from './cache-sim/meter.js';
+import {
+  type CacheSimUsage,
+  cacheSimMode,
+  fixedRatioUsage,
+  requestCacheSim,
+  scaleCacheSimSplit,
+} from './cache-sim/meter.js';
 import { clientModelHasEncryptedReasoning, mapModel, resolveContextUsage } from './converter.js';
 import {
   type LegacyThinkingBoundaryReason,
@@ -129,11 +135,13 @@ function simulatedUsage(
   fallbackTotal: number,
 ): CacheSimUsage | undefined {
   const snapshot = requestCacheSim();
-  if (snapshot === undefined) return undefined;
+  // 两种模式都在这里落地,`off` 时两个分支都给 undefined → wire 逐字节照旧。
+  if (snapshot === undefined && cacheSimMode() !== 'fixed_ratio') return undefined;
   const total = split
     ? split.inputTokens + split.cacheReadTokens + split.cacheWriteTokens
     : fallbackTotal;
-  return scaleCacheSimSplit(snapshot, total);
+  // fixed_ratio 不看请求内容,只按比例切总量;prefix 用冻结的快照定比例。
+  return snapshot === undefined ? fixedRatioUsage(total) : scaleCacheSimSplit(snapshot, total);
 }
 
 /**

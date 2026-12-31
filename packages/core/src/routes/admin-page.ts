@@ -969,7 +969,8 @@ a { color: var(--accent); }
     if (l.billedInputTokens == null) return '-';
     var nums = [l.billedInputTokens, l.billedCacheReadTokens, l.billedCacheWriteTokens, l.billedOutputTokens]
       .map(function (n) { return n == null ? '-' : n.toLocaleString(); }).join(' / ');
-    var why = { on: '按客户端 cache_control 模拟', unsupported_model: '不模拟：模型不支持', invalid_body: '不模拟：请求体读不出断点',
+    var why = { prefix: '按客户端 cache_control 模拟', fixed_ratio: '固定比例合成（与上游真实缓存无关）',
+      unsupported_model: '不模拟：模型不支持', invalid_body: '不模拟：请求体读不出断点',
       invalid_cache_control: '不模拟：cache_control 不合法', uncacheable_block: '不模拟：断点落在不可缓存的块上',
       too_many_breakpoints: '不模拟：断点超过 4 个', ttl_order: '不模拟：1h 断点排在 5m 之后', ttl_conflict: '不模拟：同一位置两个 TTL' }[l.cacheSim];
     return nums + (why ? ' <span class="sub">' + esc(why) + '</span>' : '');

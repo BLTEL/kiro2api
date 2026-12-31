@@ -373,7 +373,7 @@ async function main(): Promise<void> {
   // 4.7. 下游模拟缓存(claude/cache-sim):按客户端请求里的 cache_control 模拟 Anthropic 的
   // prompt cache 给下游计费看,只作用于 Claude Messages 两个端点。默认关,关闭时 wire 上的
   // 字节与没有这个功能时完全一样。和网关自己的精确记账是两套东西、互不读写。
-  if (config.cacheSim) {
+  if (config.cacheSimMode !== 'off') {
     const file =
       config.cacheSimFile ??
       path.join(
@@ -381,14 +381,22 @@ async function main(): Promise<void> {
         'cache-sim.json',
       );
     initCacheSim({
-      enabled: true,
+      mode: config.cacheSimMode,
+      readRatio: config.cacheSimReadRatio,
       ttlFloorS: config.cacheSimTtlFloorS,
       maxEntries: config.cacheSimMaxEntries,
       file,
     });
-    logger.info(
-      `下游模拟缓存：已开启，账本 ${file}，条目有效期下限 ${config.cacheSimTtlFloorS} 秒`,
-    );
+    if (config.cacheSimMode === 'fixed_ratio') {
+      // 合成值,与上游真实缓存无关 —— 毛利只能看请求日志里的精确数对 credits。
+      logger.info(
+        `下游模拟缓存：固定比例模式，缓存读占 ${config.cacheSimReadRatio}，不读写账本；报的数与上游真实缓存无关`,
+      );
+    } else {
+      logger.info(
+        `下游模拟缓存：按客户端 cache_control 模拟，账本 ${file}，条目有效期下限 ${config.cacheSimTtlFloorS} 秒`,
+      );
+    }
     // wire 上的优先级是「插件覆写 > 模拟值 > 精确记账」,所以 derived 的覆写模式一开,
     // 模拟值就被整段盖掉、这个开关形同虚设。两者都开多半是配错了,启动时说一声。
     if (parseEnvBool(process.env.KIRO2CLAUDE_DERIVED_OVERRIDE)) {

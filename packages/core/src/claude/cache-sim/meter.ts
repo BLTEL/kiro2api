@@ -35,6 +35,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_CACHE_SIM_MAX_ENTRIES,
+  DEFAULT_CACHE_SIM_READ_RATIO,
   DEFAULT_CACHE_SIM_TTL_FLOOR_S,
 } from '../../model/schemas/config-schema.js';
 import { getLogger } from '../../shared/logger.js';
@@ -85,12 +86,18 @@ export interface CacheSimUsage {
   readonly cacheCreation: CacheWriteByTtl;
 }
 
+/** See `Config.cacheSimMode`. */
+export type CacheSimMode = 'off' | 'prefix' | 'fixed_ratio';
+
 export interface CacheSimOptions {
-  enabled: boolean;
-  /** Lower bound on an entry's lifetime, seconds (0 = honour what the client declared). */
+  mode: CacheSimMode;
+  /** `fixed_ratio`: share of the prompt past `input_tokens` reported as a cache read. */
+  readRatio?: number;
+  /** `prefix`: lower bound on an entry's lifetime, seconds (0 = honour what the client declared). */
   ttlFloorS?: number;
+  /** `prefix` only. */
   maxEntries?: number;
-  /** Where the ledger is persisted; unset = memory only. */
+  /** `prefix`: where the ledger is persisted; unset = memory only. */
   file?: string;
 }
 
@@ -115,7 +122,8 @@ interface StoredEntry {
 // Module state
 // ---------------------------------------------------------------------------
 
-let enabled = false;
+let mode: CacheSimMode = 'off';
+let readRatio = DEFAULT_CACHE_SIM_READ_RATIO;
 let ttlFloorMs = DEFAULT_CACHE_SIM_TTL_FLOOR_S * 1000;
 let maxEntries = DEFAULT_CACHE_SIM_MAX_ENTRIES;
 let ledgerFile: string | undefined;
@@ -131,8 +139,8 @@ function now(): number {
   return Date.now() + clockOffsetMs;
 }
 
-export function cacheSimEnabled(): boolean {
-  return enabled;
+export function cacheSimMode(): CacheSimMode {
+  return mode;
 }
 
 /** The ledger scope of a request: its client key, or the system key's shared one. */
@@ -246,13 +254,15 @@ function save(): void {
 }
 
 /**
- * Starts the simulation (once, at startup). With `enabled` false nothing is read, written or
+ * Starts the simulation (once, at startup). In mode `off` nothing is read, written or
  * computed from here on, so the wire is exactly what it was before the simulation existed.
  */
 export function initCacheSim(options: CacheSimOptions): void {
   closeCacheSim();
-  enabled = options.enabled;
-  if (!enabled) return;
+  mode = options.mode;
+  if (mode === 'off') return;
+  readRatio = Math.min(Math.max(options.readRatio ?? DEFAULT_CACHE_SIM_READ_RATIO, 0), 1);
+  if (mode === 'fixed_ratio') return; // No ledger: nothing is read, written or kept.
   ttlFloorMs = Math.max(0, options.ttlFloorS ?? DEFAULT_CACHE_SIM_TTL_FLOOR_S) * 1000;
   maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_CACHE_SIM_MAX_ENTRIES);
   ledgerFile = options.file;
@@ -272,7 +282,7 @@ export function closeCacheSim(): void {
     saveTimer = undefined;
   }
   save();
-  enabled = false;
+  mode = 'off';
   ledgerFile = undefined;
   ledger = new Map();
   dirty = false;
@@ -315,20 +325,26 @@ function writesByTtl(profile: CacheSimProfile, read: number): CacheWriteByTtl {
 
 /** What freezing a request produced: the snapshot, or why there is none. */
 export interface CacheSimFreeze {
+  /** Only `prefix` produces one; `fixed_ratio` needs no lookup. */
   readonly snapshot: CacheSimSnapshot | undefined;
-  /** The request log's `cache_sim` column: `on`, or the reason the request is not simulated. */
-  readonly reason: 'on' | CacheSimSkipReason;
+  /**
+   * The request log's `cache_sim` column: the mode that applied (`prefix` / `fixed_ratio`), or,
+   * under `prefix`, why this request is not simulated after all.
+   */
+  readonly reason: CacheSimMode | CacheSimSkipReason;
 }
 
 /**
  * This request's lookup, frozen. Read-only: nothing is renewed and nothing is written, so a
  * request that fails leaves no trace and a retry of the same request sees the same numbers.
- * Call it once per request, before dispatch; `undefined` when the simulation is off, and a
- * snapshot-less freeze when the request cannot be simulated (see {@link CacheSimSkipReason}),
- * in which case the caller keeps the gateway's own accounting.
+ * Call it once per request, before dispatch; `undefined` in mode `off`, and a snapshot-less
+ * freeze under `fixed_ratio` (no lookup needed) or when `prefix` cannot simulate the request
+ * (see {@link CacheSimSkipReason}), in which case the caller keeps the gateway's own accounting.
  */
 export function freezeCacheSim(body: unknown, scope: string): CacheSimFreeze | undefined {
-  if (!enabled) return undefined;
+  if (mode === 'off') return undefined;
+  // fixed_ratio 只用总量:不解析请求体、不查账本,所以没有快照可冻。
+  if (mode === 'fixed_ratio') return { snapshot: undefined, reason: 'fixed_ratio' };
   const plan = buildCacheSimProfile(body);
   if (plan.kind !== 'simulate') return { snapshot: undefined, reason: plan.reason };
   const { profile } = plan;
@@ -339,7 +355,7 @@ export function freezeCacheSim(body: unknown, scope: string): CacheSimFreeze | u
   );
   const split = cacheSplit(profile, hit);
   return {
-    reason: 'on',
+    reason: 'prefix',
     snapshot: {
       scope,
       profile,
@@ -375,7 +391,7 @@ const perRequest = new WeakMap<RequestContext, CacheSimFreeze>();
  */
 export function freezeRequestCacheSim(body: unknown, clientKeyId: string | undefined): void {
   const ctx = getRequestContext();
-  if (!enabled || ctx === undefined || perRequest.has(ctx)) return;
+  if (mode === 'off' || ctx === undefined || perRequest.has(ctx)) return;
   const freeze = freezeCacheSim(body, cacheSimScope(clientKeyId));
   if (freeze) perRequest.set(ctx, freeze);
 }
@@ -419,7 +435,7 @@ function evict(): void {
  * nothing. Idempotent — a second call for the same snapshot does nothing.
  */
 export function commitCacheSimSnapshot(snapshot: CacheSimSnapshot | undefined): void {
-  if (!enabled || snapshot === undefined || committed.has(snapshot)) return;
+  if (mode !== 'prefix' || snapshot === undefined || committed.has(snapshot)) return;
   committed.add(snapshot);
   const at = now();
   const { profile } = snapshot;
@@ -513,6 +529,40 @@ export function scaleCacheSimSplit(snapshot: CacheSimSnapshot, total: number): C
     },
   };
 }
+
+/**
+ * The `fixed_ratio` mode's usage for a prompt of `total` tokens, or `undefined` in any other
+ * mode. No ledger, no `cache_control`, no prefix hashes: the prompt is simply apportioned.
+ *
+ * `input_tokens` is 2 — the reference implementation's value, and two is what Anthropic charges
+ * as fresh input on a turn that read everything else from cache. Below that the whole prompt is
+ * input: a prompt of 1 token has nothing to have cached. The rest splits by `readRatio`, the
+ * read rounding down so the remainder lands on the write, and the three fields sum to `total`.
+ *
+ * **Every write is reported as 5m, never 1h.** Downstream prices a 1h write higher, and these
+ * numbers are synthesized, not measured — claiming the pricier tier would overcharge for a
+ * lifetime nothing here actually honours.
+ *
+ * ★ What this reports has nothing to do with the upstream's real cache. The margin is the
+ * request log's own columns against the credits, never these numbers.
+ */
+export function fixedRatioUsage(total: number): CacheSimUsage | undefined {
+  if (mode !== 'fixed_ratio') return undefined;
+  const zero = { ephemeral5m: 0, ephemeral1h: 0 };
+  const inputTokens = Math.min(Math.max(Math.trunc(total), 0), FIXED_RATIO_INPUT_TOKENS);
+  const rest = Math.max(Math.trunc(total) - inputTokens, 0);
+  const cacheReadTokens = Math.floor(rest * readRatio);
+  const cacheWriteTokens = rest - cacheReadTokens;
+  return {
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    cacheCreation: { ...zero, ephemeral5m: cacheWriteTokens },
+  };
+}
+
+/** `fixed_ratio` 恒定的 `input_tokens`(参考实现的取值)。 */
+const FIXED_RATIO_INPUT_TOKENS = 2;
 
 export const __testing__ = {
   entryKey,
