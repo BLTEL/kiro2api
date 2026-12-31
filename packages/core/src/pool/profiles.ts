@@ -2,9 +2,11 @@
  * Resolve the CodeWhisperer profile ARN of a pool account.
  *
  * Builder ID accounts all share one fixed placeholder ARN (the value kiro-cli
- * itself stores after a Builder ID login). IAM Identity Center accounts have a
- * real profile per organisation, listed by `ListAvailableProfiles` in the
- * regions Kiro runs in. Both management and chat requests may require it.
+ * itself stores after a Builder ID login), and social (GitHub / Google) accounts
+ * share one of their own (`socialProfile`, no discovery call). IAM Identity
+ * Center accounts have a real profile per organisation, listed by
+ * `ListAvailableProfiles` in the regions Kiro runs in. Both management and chat
+ * requests may require it.
  */
 
 import axios from 'axios';
@@ -16,6 +18,7 @@ import {
 } from '../kiro/client-profile.js';
 import type { EgressHttp } from '../kiro/egress.js';
 import { applyRetryHeaders } from '../kiro/retry-executor.js';
+import { SOCIAL_PROFILE_ARN } from '../kiro/token-manager.js';
 import { getLogger } from '../shared/logger.js';
 
 export const BUILDER_ID_START_URL = 'https://view.awsapps.com/start';
@@ -46,6 +49,18 @@ export async function resolveProfile(
     return { profileArn: BUILDER_ID_PROFILE_ARN, apiRegion: 'us-east-1' };
   }
   return discoverProfile(accessToken, http);
+}
+
+/**
+ * The profile of a social (GitHub / Google) account: one fixed ARN they all share.
+ *
+ * ⚠ No discovery call. A social account has no profile of its own, so
+ * `ListAvailableProfiles` would answer nothing useful — and asking at all spends a request
+ * (and a log line) on every account that joins. The shared ARN is what the upstream accepts;
+ * see `SOCIAL_PROFILE_ARN`.
+ */
+export function socialProfile(): ResolvedProfile {
+  return { profileArn: SOCIAL_PROFILE_ARN, apiRegion: 'us-east-1' };
 }
 
 /** Imports without a Start URL can belong to either kind of account. Only

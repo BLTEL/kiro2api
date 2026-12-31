@@ -335,7 +335,7 @@ a { color: var(--accent); }
         <textarea id="pText" placeholder='粘贴 JSON，例如从另一台 kiro2api 导出的账号文件、kiro.rs 的 credentials.json，或 kiro-cli / Kiro IDE 的 token 文件加上注册文件（可以前后连着粘贴）'></textarea>
         <div class="row" style="margin-top:8px"><label>备注名</label><input id="pName" placeholder="可选，只对单个账号生效；导出的文件里自带名字"></div>
         <button class="primary" id="pImport">导入</button>
-        <p class="hint">选中的文件内容会填进上面的文本框，确认后再点导入。需要 refreshToken 加 clientId / clientSecret，或者一个 kiroApiKey。GitHub、Google 社交登录的账号不支持。</p>
+        <p class="hint">选中的文件内容会填进上面的文本框，确认后再点导入。需要 refreshToken 加 clientId / clientSecret，或者一个 kiroApiKey。GitHub、Google 社交登录的凭据带上 <code>"authMethod": "social"</code>（或 <code>provider</code> 是 google / github）就能导入，不需要 clientId / clientSecret。</p>
       </div>
 
       <div id="loginBox" class="login-box hidden">
@@ -500,7 +500,7 @@ a { color: var(--accent); }
     var m = $('addMsg'); m.textContent = text || ''; m.className = 'msg ' + (ok ? 'ok' : 'bad');
   }
 
-  var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite', 'api-key': 'API Key' };
+  var SOURCE = { 'builder-id': 'Builder ID', 'idc': 'IdC', 'import': '导入', 'kiro-cli': 'kiro-cli SQLite', 'api-key': 'API Key', 'social': '社交登录' };
   var egressList = [];
   var egressProbe = {};
   function egressById(id) {
@@ -740,8 +740,10 @@ a { color: var(--accent); }
     m.innerHTML = '<button data-menu="quota">查额度</button>'
       + '<button data-menu="rename">改名</button>'
       + '<button data-menu="export">导出 JSON</button>'
+      // 重新登录走设备码流程：API Key 没有可登录的东西，社交登录也没有设备码流程
+      // （浏览器登录是 issue #17 的第二步），这两类只能粘贴新凭据。
       + (a.source === 'kiro-cli' ? '' : '<hr>'
-        + (a.source === 'api-key' ? '' : '<button data-menu="relogin">重新登录</button>')
+        + (a.source === 'api-key' || a.source === 'social' ? '' : '<button data-menu="relogin">重新登录</button>')
         + '<button data-menu="paste">粘贴新凭据</button>'
         + '<hr><button class="danger" data-menu="delete">删除</button>');
     document.body.appendChild(m);

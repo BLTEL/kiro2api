@@ -234,11 +234,31 @@ plugin-derived 据此反演(`gptCacheDerivedBreakdown`):按隐藏推理 = 0 解�
 - body 侧与 KAS 唯一有意的偏离:system 折进首条 user,不造 `assistant:"I will follow these instructions."`(见「注入文本」);KAS 自己的 `You are Kiro…` 人设不发。同一 prompt 下网关与 KAS 的 GAR body 结构逐键一致。
 - 头侧唯一有意的偏离:**`tokentype: API_KEY`**,只在 Kiro API Key 账号的 GAR / InvokeMCP 上发。**来源:参考实现,未抓包验证**——fixture 的 `kas` / `shell` 两个身份都录自设备码登录,没有 API Key 会话的样本,所以这个头的名字、值和适用端点都没有抓包证据,只能靠真实 API Key 账号验证。API Key 做 bearer 时上游要靠它区分凭据类型。唯一构造点 `apiKeyTokenTypeHeader`(`kiro/provider.ts`),判别子是 `apiKeyOf()` 而不是裸读 `authMethod`;别的凭据一个字节都不变。社交登录凭据只换 Bearer,不加任何头。守卫 `test/static/kiro-wire-v3.test.ts` 的「the one allowed deviation」组显式放行这一处并钉死只有这一处。
 - API Key 凭据没有 `expiresAt`,而 `isTokenExpired` 对缺 `expiresAt` 的凭据一律答 `true`:**分流必须在所有过期判断之前**(`acquireContext` 第一行、`forceRefreshToken` 开头),否则它会掉进 OIDC `CreateToken`、因为缺 clientId 永远冷却。守卫 `test/pool/account-api-key.test.ts`。
+- 刷新侧还有一个放行的主机:社交登录(GitHub / Google)的凭据走 Kiro 自己的 auth service,同样**来源于参考实现、未抓包验证**,见踩坑「社交登录凭据的刷新 wire」。
 - axios 会自动补 `accept` / `accept-encoding`,header 值置 `false` 才压得住(`SUPPRESS_AXIOS_DEFAULTS`)。
 - 交互与非交互是两种客户端身份:非交互(`--no-interactive`)发 `origin: AI_EDITOR`、归因头 `unrecognized`、UA 末尾 `acp-client/kiro-cli-non-interactive`;交互是 `KIRO_CLI`、`kiro-cli`、`acp-client/kiro-cli`。上游按 origin 注入不同的系统前缀、各自缓存。网关流量是交互式 agent,对齐交互身份。
 - 抓包:`scripts/capture-kiro-cli.sh` 在 `script` 伪终端里跑交互式 TUI,stdin 接 keepalive 撑着的管道(TUI 一 EOF 就退出,BSD `script` 不收 FIFO);`--trust-workspace` 只对本次生效。`KIRO_KAS_ENDPOINT` / `KIRO_KAS_CONTROL_PLANE_ENDPOINT` 交互与非交互都认,Rust 外壳靠临时 settings。别用 `KIRO_KAS_SERVER_PATH` 包装器:录出的 UA 是 `KAS/unknown`,不能当画像。
 - 3.14.0 抓包与 2.34.0 的差异:主会话 `agentMode` 从 `vibe` 变 `default-v2`,GAR 多一个静态头 `x-amzn-kiro-mode-identifier: default-v2`;重试头 `x-kiro-attempt` 改名 `x-amzn-kiro-attempt`;KAS 会先发一条 `agentMode=session-title` 的标题 GAR,抓包必须跳过;`kiro-cli profile` 只对 Pro 开放,抓外壳 UA 改跑 `whoami`(发 GetUsageLimits)。
 - 守卫 `test/static/kiro-wire-v3.test.ts`、`test/kiro/provider-v3-wire.test.ts`。
+
+### 社交登录凭据的刷新 wire
+
+GitHub / Google 登录的凭据由 **Kiro 自己的 auth service** 刷新,不是 AWS SSO OIDC。**整段 wire 没有抓包证据,全部来自读参考实现的源码**——上游认不认只能拿真实社交账号试。唯一构造点 `refreshSocialToken`(`kiro/token-manager.ts`),判别子 `socialRefreshTokenOf`(不是裸读 `authMethod`)。
+
+- `POST https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken`,**固定 us-east-1**:社交登录只有这一个 auth service,把凭据的 region 拼进 host 会打到不存在的主机。
+- body 只有 `{"refreshToken": "<token>"}`(camelCase):没有设备注册的 `clientId` / `clientSecret`,也没有 `grantType`。
+- 头只有 `content-type: application/json`、`accept: */*`、`accept-encoding: gzip`、`user-agent: Kiro-CLI`。**不发** `amz-sdk-*` / `x-amzn-kiro-attempt`(不是 AWS SDK 端点)、**不发** `Connection`。
+- 响应 camelCase:`accessToken` 必有;`refreshToken` **会轮换**,给了就必须替换;`profileArn` 给了就替换。
+- `profileArn` 缺省落到社交账号共享的 `arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK`(`SOCIAL_PROFILE_ARN`)。**它不是占位符**,社交账号没有自己的 profile:别拿社交凭据调 `ListAvailableProfiles`(`socialProfile()`,`pool/profiles.ts`,无发现请求)。
+- **失效判定与 OIDC 有意不同**:`401` 和 `400 + "invalid_grant" + Invalid refresh token provided` **都**算 refresh token 永久失效 → `RefreshTokenInvalidError` → 号池永久停用(`#disableInvalidRefresh`)。
+  - 401 是**实测**:拿一个无效 token 直打该端点,返回 `401 {"message":"Bad credentials"}`,**不是**参考实现描述的 400 + `invalid_grant`。只认 400 的话,被吊销的社交 token 永远判不出失效,号池会反复冷却、一直打上游。
+  - 400 + `invalid_grant` 这一支来源是参考实现、**未实测到**(真实被吊销的 token 是不是这个形态要真账号才能验),所以两种形态都收。
+  - **别照搬到 OIDC**:AWS SSO OIDC 的 401 是 `invalid_client`,说的是设备注册的 clientId / clientSecret 不对,不是 refresh token 的问题。社交凭据根本没有设备注册,它的 401 只可能在说 token 本身;服务自己故障是 5xx,不走这条。
+  - **429 只冷却不停用**(token 还好,服务只是忙)。与「永久失效」误判代价相反,别统一。
+- 社交凭据**没有**设备注册:掉进 OIDC `CreateToken` 会因为缺 `clientId` 失败、把账号永久冷却(和 API Key 同一个坑)。所以 `refreshToken()` 开头显式拒收社交凭据,每个刷新调用点都走 `refreshCredential()` 分流。
+- 对话请求不因此多发任何头:社交凭据只换 Bearer。
+- **回滚**:旧版本不认 `authMethod: 'social'`,加载这类账号会反复冷却——**回滚前先停用社交账号**。
+- 守卫 `test/kiro/social-refresh.test.ts`(逐头逐字段)、`test/pool/account-social.test.ts`(号池行为)、`test/static/kiro-wire-v3.test.ts` 的「the social login refresh host」组(钉死主机只有这一处、region 不拼进去)。
 
 ### 重试头的三个调用点
 

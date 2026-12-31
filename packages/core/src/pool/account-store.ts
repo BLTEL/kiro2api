@@ -13,9 +13,10 @@ import { getLogger } from '../shared/logger.js';
 
 /**
  * How the account entered the pool. `kiro-cli` keeps its credential in kiro-cli's SQLite;
- * `api-key` holds a Kiro API key, which is its own bearer and is never refreshed.
+ * `api-key` holds a Kiro API key, which is its own bearer and is never refreshed; `social`
+ * is a GitHub / Google sign-in, refreshed by Kiro's own auth service.
  */
-export type AccountSource = 'builder-id' | 'idc' | 'import' | 'kiro-cli' | 'api-key';
+export type AccountSource = 'builder-id' | 'idc' | 'import' | 'kiro-cli' | 'api-key' | 'social';
 
 export interface AccountStats {
   requests: number;

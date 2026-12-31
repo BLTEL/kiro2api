@@ -93,6 +93,7 @@
 import type { LoadedCredentials } from '../kiro/credentials-loader.js';
 import {
   DIRECT_EGRESS,
+  type EgressHttp,
   egressDownUntil,
   egressIds,
   egressOf,
@@ -136,7 +137,7 @@ import {
   newAccountId,
   type StoredAccount,
 } from './account-store.js';
-import { resolveImportedProfile } from './profiles.js';
+import { resolveImportedProfile, socialProfile } from './profiles.js';
 
 /**
  * Active bonus / free-trial credits of a usage breakdown, summed. Upstream timestamps are
@@ -1166,7 +1167,9 @@ export class AccountPool implements TokenSource {
       () => egress,
       input.credentials.profileArn
         ? undefined
-        : (token, http) => resolveImportedProfile(token, startUrl, http),
+        : source === 'social'
+          ? async () => socialProfile()
+          : (token, http) => resolveImportedProfile(token, startUrl, http),
     );
     await probe.acquireContext();
     const usage = await probe.getUsageLimits();
@@ -1792,8 +1795,16 @@ export class AccountPool implements TokenSource {
 
   #makeSlot(account: StoredAccount, persistence: CredentialPersistence): Slot {
     // An imported credential and an API key both arrive without a profileArn; discover it on
-    // the first call. Device logins resolve theirs while logging in.
+    // the first call. Device logins resolve theirs while logging in. A social account has one
+    // fixed shared ARN and must never reach discovery (`socialProfile`).
     const discoverProfile = account.source === 'import' || account.source === 'api-key';
+    const resolveProfileArn =
+      account.source === 'social'
+        ? async () => socialProfile()
+        : discoverProfile
+          ? (token: string, http: EgressHttp) =>
+              resolveImportedProfile(token, account.startUrl, http)
+          : undefined;
     return {
       account,
       manager: new SingleTokenManager(
@@ -1801,9 +1812,7 @@ export class AccountPool implements TokenSource {
         account.credentials,
         persistence,
         () => account.egress,
-        discoverProfile
-          ? (token, http) => resolveImportedProfile(token, account.startUrl, http)
-          : undefined,
+        resolveProfileArn,
       ),
       cooldownUntil: 0,
       lastPickedAt: 0,

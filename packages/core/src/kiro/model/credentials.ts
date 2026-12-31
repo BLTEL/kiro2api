@@ -7,8 +7,10 @@ import { effectiveApiRegion, effectiveAuthRegion } from '../../model/config.js';
  * - `idc` — AWS SSO OIDC (Builder ID, IAM Identity Center, device code flow). The default:
  *   a credential written before this field existed is one of these.
  * - `api-key` — a Kiro API key. There is nothing to refresh; the key itself is the bearer.
+ * - `social` — a GitHub / Google sign-in. Refreshed, but by Kiro's own auth service instead of
+ *   AWS SSO OIDC, and without a device registration (see `socialRefreshTokenOf`).
  */
-export type KiroAuthMethod = 'idc' | 'api-key';
+export type KiroAuthMethod = 'idc' | 'api-key' | 'social';
 
 /**
  * Kiro 凭据（device code flow / AWS SSO OIDC，或 Kiro API Key）。
@@ -20,6 +22,10 @@ export type KiroAuthMethod = 'idc' | 'api-key';
  *
  * `authMethod: 'api-key'` 的凭据只有 `kiroApiKey`：没有 refresh token、没有设备注册，
  * 也没有有效期，所以**一切过期判断之前**就要分流（真相源 `apiKeyOf`，`token-manager.ts`）。
+ *
+ * `authMethod: 'social'`（GitHub / Google 登录）有 refresh token 但**没有**设备注册：刷新走
+ * Kiro 自己的 auth service，不是 AWS SSO OIDC，所以不能要求 `clientId` / `clientSecret`
+ * （真相源 `socialRefreshTokenOf`）。
  */
 export interface KiroCredentials {
   /** 缺省（旧凭据、设备码登录）等于 `idc`。 */
@@ -51,6 +57,22 @@ export function apiKeyOf(cred: KiroCredentials): string | undefined {
   if (cred.authMethod !== 'api-key') return undefined;
   const key = cred.kiroApiKey;
   return key && key.length > 0 ? key : undefined;
+}
+
+/**
+ * The refresh token of a social (GitHub / Google) credential, or undefined for every other kind.
+ * **The** discriminator for this credential kind; every caller must ask here instead of reading
+ * `authMethod` itself.
+ *
+ * ⚠ Must be consulted **before** the AWS SSO OIDC refresh path. A social credential has no
+ * device registration, so an OIDC `CreateToken` would fail on the missing `clientId` and cool
+ * the account down for ever — the same trap API keys fall into (`apiKeyOf`). It is refreshed
+ * against Kiro's own auth service instead (`refreshSocialToken` in `token-manager.ts`).
+ */
+export function socialRefreshTokenOf(cred: KiroCredentials): string | undefined {
+  if (cred.authMethod !== 'social') return undefined;
+  const token = cred.refreshToken;
+  return token && token.length > 0 ? token : undefined;
 }
 
 /**
