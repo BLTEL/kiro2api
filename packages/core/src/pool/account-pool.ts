@@ -116,6 +116,7 @@ import type {
   TokenSource,
 } from '../kiro/token-source.js';
 import type { Config } from '../model/config.js';
+import { constantTimeEq } from '../shared/auth.js';
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext, type RequestContext } from '../shared/request-context.js';
 import {
@@ -1002,8 +1003,23 @@ export class AccountPool implements TokenSource {
     });
   }
 
-  /** Keep an imported account even when its initial quota check fails. */
+  /**
+   * Keep an imported account even when its initial quota check fails.
+   *
+   * A refresh token some account already holds (disabled and kiro-cli accounts included) is
+   * refused: two accounts refreshing one token invalidate each other. Nothing is added; the
+   * result carries the holder's id and names it. The check runs before the first `await`, so
+   * two imports of one token at the same time cannot both pass it.
+   */
   async addAccount(input: NewAccount): Promise<{ id: string; verified: boolean; error?: string }> {
+    const holder = this.#holderOf(input.credentials.refreshToken);
+    if (holder) {
+      return {
+        id: holder.account.id,
+        verified: false,
+        error: `凭据已存在：账号「${holder.account.name}」用的是同一个 refresh token，未重复添加`,
+      };
+    }
     const id = newAccountId();
     const account: StoredAccount = {
       id,
@@ -1037,6 +1053,16 @@ export class AccountPool implements TokenSource {
     } catch {
       return { id, verified: false, error: '账号已保存，额度查询失败，请稍后重试查额度' };
     }
+  }
+
+  /** The account whose current credential has this refresh token. Compared in constant time. */
+  #holderOf(refreshToken: string | undefined): Slot | undefined {
+    if (!refreshToken) return undefined;
+    for (const s of this.#slots.values()) {
+      const held = s.manager.credentials().refreshToken;
+      if (held && constantTimeEq(held, refreshToken)) return s;
+    }
+    return undefined;
   }
 
   update(id: string, patch: { name?: string; enabled?: boolean; egress?: string }): boolean {

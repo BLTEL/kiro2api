@@ -1,0 +1,185 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
+import { SingleTokenManager } from '../../src/kiro/token-manager.js';
+import type { Config } from '../../src/model/config.js';
+import { AccountPool } from '../../src/pool/account-pool.js';
+import { AccountStore } from '../../src/pool/account-store.js';
+import type { DeviceLoginManager } from '../../src/pool/device-login.js';
+import type { EgressRegistry } from '../../src/pool/egress-registry.js';
+import { registerAdminRoutes } from '../../src/routes/admin.js';
+
+const config = { region: 'us-east-1', apiKey: 'test' } as Config;
+const ADMIN_KEY = 'admin';
+const REFRESH = 'refresh-token-under-test';
+
+function credentials(refreshToken = REFRESH): KiroCredentials {
+  return {
+    accessToken: 'access',
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    refreshToken,
+    clientId: 'client',
+    clientSecret: 'secret',
+  };
+}
+
+let dir: string;
+let file: string;
+let store: AccountStore;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro2api-dedupe-'));
+  file = path.join(dir, 'accounts.json');
+  store = new AccountStore(file);
+  // Nothing goes upstream: the token is taken as valid and the quota query is skipped.
+  vi.spyOn(SingleTokenManager.prototype, 'acquireContext').mockImplementation(async function (
+    this: SingleTokenManager,
+  ) {
+    return { credentials: this.credentials(), token: 'token' };
+  });
+  vi.spyOn(AccountPool.prototype, 'refreshAccount').mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/** Accounts in the file on disk, read back by a fresh store. */
+function savedNames(): string[] {
+  const reread = new AccountStore(file);
+  reread.load();
+  return reread.list().map((a) => a.name);
+}
+
+describe('AccountPool.addAccount: a refresh token already in the pool', () => {
+  it('is refused, naming the account that holds it, and nothing is added', async () => {
+    const pool = new AccountPool(config, store);
+    const first = await pool.addAccount({
+      name: 'first',
+      source: 'import',
+      credentials: credentials(),
+    });
+    expect(first.verified).toBe(true);
+
+    const again = await pool.addAccount({
+      name: 'second',
+      source: 'import',
+      credentials: credentials(),
+    });
+    expect(again).toEqual({
+      id: first.id,
+      verified: false,
+      error: expect.stringMatching(/已存在.*「first」/),
+    });
+    expect(again.error).not.toContain(REFRESH);
+    expect(pool.list().map((a) => a.name)).toEqual(['first']);
+    expect(savedNames()).toEqual(['first']);
+  });
+
+  it('is refused when the holder is disabled', async () => {
+    const pool = new AccountPool(config, store);
+    const { id } = await pool.addAccount({
+      name: 'off',
+      source: 'import',
+      credentials: credentials(),
+    });
+    pool.update(id, { enabled: false });
+    const again = await pool.addAccount({ source: 'import', credentials: credentials() });
+    expect(again.error).toMatch(/已存在.*「off」/);
+    expect(pool.list()).toHaveLength(1);
+  });
+
+  it('is refused when the kiro-cli account holds it', async () => {
+    const pool = new AccountPool(config, store, {
+      credentials: credentials('cli-refresh'),
+      source: { dbPath: path.join(dir, 'absent.sqlite3'), extraFields: {} },
+    });
+    const again = await pool.addAccount({
+      source: 'import',
+      credentials: credentials('cli-refresh'),
+    });
+    expect(again.error).toMatch(/已存在.*「kiro-cli \(SQLite\)」/);
+    expect(pool.list()).toHaveLength(1);
+  });
+
+  it('a different refresh token is still added', async () => {
+    const pool = new AccountPool(config, store);
+    await pool.addAccount({ name: 'a', source: 'import', credentials: credentials('ra') });
+    const b = await pool.addAccount({
+      name: 'b',
+      source: 'import',
+      credentials: credentials('rb'),
+    });
+    expect(b.verified).toBe(true);
+    expect(pool.list().map((a) => a.name)).toEqual(['a', 'b']);
+  });
+});
+
+describe('POST /admin/api/accounts/import: the same credential twice', () => {
+  let app: FastifyInstance;
+  let pool: AccountPool;
+
+  beforeEach(async () => {
+    pool = new AccountPool(config, store);
+    app = Fastify({ logger: false });
+    await app.register(
+      async (instance) =>
+        registerAdminRoutes(instance, {
+          adminKey: ADMIN_KEY,
+          apiKey: 'client',
+          pool,
+          logins: {} as DeviceLoginManager,
+          egress: {} as EgressRegistry,
+        }),
+      { prefix: '/admin' },
+    );
+    await app.ready();
+  });
+  afterEach(async () => {
+    await app.close();
+  });
+
+  function importText(text: string, name?: string) {
+    return app.inject({
+      method: 'POST',
+      url: '/admin/api/accounts/import',
+      headers: { authorization: `Bearer ${ADMIN_KEY}`, 'content-type': 'application/json' },
+      payload: JSON.stringify({ text, name }),
+    });
+  }
+
+  it('the second import says it already exists and the pool keeps one account', async () => {
+    const text = JSON.stringify(credentials());
+    const first = (await importText(text, 'first')).json();
+    expect(first.results).toEqual([{ id: expect.any(String), verified: true }]);
+
+    const res = await importText(text, 'second');
+    expect(res.statusCode).toBe(200);
+    expect(res.json().results).toEqual([
+      {
+        id: first.results[0].id,
+        verified: false,
+        error: expect.stringMatching(/已存在.*「first」/),
+      },
+    ]);
+    expect(res.body).not.toContain(REFRESH);
+    expect(pool.list().map((a) => a.name)).toEqual(['first']);
+    expect(savedNames()).toEqual(['first']);
+  });
+
+  it('two entries of one paste with the same token add one account', async () => {
+    const text = JSON.stringify([
+      { ...credentials(), name: 'one' },
+      { ...credentials(), name: 'two' },
+    ]);
+    const { results } = (await importText(text)).json();
+    expect(results).toHaveLength(2);
+    expect(results[0].verified).toBe(true);
+    expect(results[1].error).toMatch(/已存在.*「one」/);
+    expect(pool.list().map((a) => a.name)).toEqual(['one']);
+  });
+});
