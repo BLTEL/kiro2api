@@ -25,13 +25,22 @@
  * 2. A subagent seen for the first time starts on its root conversation's account
  *    (`rootKey`) when that has fewer than `poolMaxInflight` (default 4) requests
  *    in flight and is not on hold; otherwise it is placed like a new conversation.
- * 3. A new conversation goes to an account with no hold, fewest requests in
- *    flight, ties broken by least recently picked. If every account is on hold it
- *    takes the one that frees up first and waits.
- * 4. Disabled / hard-cooling accounts (quota, credential), accounts the executor
+ * 3. A new conversation goes to the account whose upstream cache holds the longest
+ *    prefix of its prompt (`promptShape`, beyond the tool list), if that account has
+ *    room and no hold — a full or held one is not waited for. This keeps a client that
+ *    sends no session id, and so gets a random conversationId every turn, on the
+ *    account that has its prompt cached. GPT is never placed this way (its cache is
+ *    per conversationId).
+ * 4. Otherwise to an account with no hold, fewest requests in flight, ties broken by
+ *    least recently picked. If every account is on hold it takes the one that frees
+ *    up first and waits.
+ * 5. Disabled / hard-cooling accounts (quota, credential), accounts the executor
  *    excluded, and accounts whose plan lacks the model (ListAvailableModels) are
  *    skipped. If no enabled account offers the model: `model_unavailable`, nothing
  *    is sent upstream.
+ *
+ * Each pick is labelled (`PoolPick`, in the request log): which of these rules chose
+ * the account.
  *
  * In-flight counting needs a request context: the lease lives on it and is
  * released when the HTTP response closes (index.ts), so a stream counts until
@@ -81,6 +90,7 @@ import {
 } from '../kiro/egress.js';
 import type { KiroCredentials } from '../kiro/model/credentials.js';
 import type { UsageBreakdown, UsageLimitsResponse } from '../kiro/model/usage-limits.js';
+import { cachedPrefixTokens, type PromptShape } from '../kiro/prompt-cache.js';
 import { ProviderError } from '../kiro/provider-error.js';
 import {
   type CredentialPersistence,
@@ -97,7 +107,12 @@ import type {
 import type { Config } from '../model/config.js';
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext, type RequestContext } from '../shared/request-context.js';
-import { noteAccountAttempt, noteThrottleWait } from '../shared/request-log.js';
+import {
+  noteAccountAttempt,
+  noteRouting,
+  noteThrottleWait,
+  type PoolPick,
+} from '../shared/request-log.js';
 import {
   type AccountSource,
   type AccountStore,
@@ -360,11 +375,8 @@ function sleep(ms: number): Promise<void> {
 
 interface Picked {
   slot: Slot;
-  /**
-   * sticky = the conversation's own account; new = first placement; moved = its
-   * account left rotation (re-pinned); spilled = home is full, this request only.
-   */
-  how: 'sticky' | 'new' | 'moved' | 'spilled';
+  /** Which selection rule chose the account; meanings at `PoolPick`. */
+  how: PoolPick;
 }
 
 export class AccountPool implements TokenSource {
@@ -458,6 +470,11 @@ export class AccountPool implements TokenSource {
           this.#setAffinity(opts.affinityKey, slot.account.id);
         const reqCtx = getRequestContext();
         if (reqCtx) {
+          // A retry that lands on the account the request already has (throttle retry,
+          // empty-stream retry) keeps the reason that account was chosen for.
+          if (reqCtx.accountId !== slot.account.id || reqCtx.poolPick === undefined) {
+            noteRouting({ poolPick: how });
+          }
           reqCtx.accountId = slot.account.id;
           this.#lease(reqCtx, slot);
         }
@@ -467,6 +484,8 @@ export class AccountPool implements TokenSource {
             moved: 'pool conversation moved to another account',
             spilled: 'pool request spilled off its busy sticky account',
             sticky: 'pool wait succeeded',
+            root: 'pool wait succeeded',
+            content: 'pool wait succeeded',
             new: 'pool wait succeeded',
           }[how];
           getLogger().info({
@@ -1101,17 +1120,48 @@ export class AccountPool implements TokenSource {
       moved = home !== undefined;
     }
 
+    // Room and no hold: an account worth starting on without waiting for it.
+    const free = (s: Slot | undefined): s is Slot =>
+      ok(s) && (maxInflight <= 0 || s.inflight < maxInflight) && holdUntil(s, model) <= now;
+
     // A new subagent starts on its root conversation's account when that has room.
     if (!moved && opts.rootKey && opts.rootKey !== opts.affinityKey) {
       const root = this.#home(opts.rootKey, now);
-      const roomy = (s: Slot) => maxInflight <= 0 || s.inflight < maxInflight;
-      if (ok(root) && roomy(root) && holdUntil(root, model) <= now) {
-        return { slot: root, how: 'new' };
-      }
+      if (free(root)) return { slot: root, how: 'root' };
     }
+
+    // No account yet: the one whose upstream cache holds the most of this prompt. A full or
+    // held one is passed over rather than waited for.
+    const cached = opts.promptShape && this.#mostCached(opts.promptShape, free);
+    if (cached) return { slot: cached, how: moved ? 'moved' : 'content' };
 
     const best = this.#leastLoaded(ok, model, now);
     return best ? { slot: best, how: moved ? 'moved' : 'new' } : undefined;
+  }
+
+  /**
+   * Among `eligible` accounts, the one whose upstream cache holds the longest prefix of `shape`
+   * (`cachedPrefixTokens`); ties: fewer in flight, then least recently picked. Undefined when
+   * no eligible account holds any of it.
+   */
+  #mostCached(shape: PromptShape, eligible: (s: Slot) => boolean): Slot | undefined {
+    let best: Slot | undefined;
+    let bestTokens = 0;
+    for (const [id, tokens] of cachedPrefixTokens(shape)) {
+      const s = this.#slots.get(id);
+      if (!s || tokens <= 0 || !eligible(s)) continue;
+      if (
+        !best ||
+        tokens > bestTokens ||
+        (tokens === bestTokens &&
+          (s.inflight < best.inflight ||
+            (s.inflight === best.inflight && s.lastPickedAt < best.lastPickedAt)))
+      ) {
+        best = s;
+        bestTokens = tokens;
+      }
+    }
+    return best;
   }
 
   /**

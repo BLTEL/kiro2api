@@ -73,6 +73,8 @@ describe('RequestLogStore', () => {
         throttleRetries: 3,
         throttleWaitMs: 7_500,
         accounting: 'local',
+        poolPick: 'content',
+        hasSession: false,
       }),
     );
     const { total, items } = store.list({}, 10, 0);
@@ -98,6 +100,8 @@ describe('RequestLogStore', () => {
         throttleRetries: 3,
         throttleWaitMs: 7_500,
         accounting: 'local',
+        poolPick: 'content',
+        hasSession: false,
       }),
     );
   });
@@ -128,6 +132,29 @@ describe('RequestLogStore', () => {
     expect(items.map((i) => [i.reqId, i.throttleRetries, i.throttleWaitMs])).toEqual([
       ['fresh', 1, 2_000],
       ['legacy', 0, 0],
+    ]);
+  });
+
+  it('adds the pool pick and session columns to an older request log, old rows stay unset', () => {
+    store.close();
+    const file = path.join(dir, 'before-pick.db');
+    new RequestLogStore(file).close();
+    const old = new Database(file);
+    old.exec('ALTER TABLE requests DROP COLUMN pool_pick');
+    old.exec('ALTER TABLE requests DROP COLUMN has_session');
+    old.exec(
+      "INSERT INTO requests (ts, req_id, method, path, stream, status, duration_ms) VALUES (1, 'legacy', 'POST', '/x', 0, 200, 5)",
+    );
+    old.close();
+
+    store = new RequestLogStore(file);
+    store.insert(entry({ ts: 2, reqId: 'sticky', poolPick: 'sticky', hasSession: true }));
+    store.insert(entry({ ts: 3, reqId: 'single' }));
+    const items = store.list({}, 10, 0).items;
+    expect(items.map((i) => [i.reqId, i.poolPick, i.hasSession])).toEqual([
+      ['single', undefined, undefined],
+      ['sticky', 'sticky', true],
+      ['legacy', undefined, undefined],
     ]);
   });
 
@@ -322,6 +349,15 @@ describe('entryFromDraft', () => {
     // unknown ids fall back to the id itself
     expect(e.accountName).toBe('b');
     expect(e.accountsTried).toEqual(['Alpha', 'b']);
+  });
+
+  it('carries the pool pick reason and the session flag', () => {
+    const e = entryFromDraft({ ...base, poolPick: 'content', hasSession: false }, () => 'Alpha');
+    expect(e.poolPick).toBe('content');
+    expect(e.hasSession).toBe(false);
+    const bare = entryFromDraft(base, () => 'Alpha');
+    expect(bare.poolPick).toBeUndefined();
+    expect(bare.hasSession).toBeUndefined();
   });
 
   it('omits accountsTried when only one account served the request', () => {

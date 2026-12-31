@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
+import { promptCacheTracker } from '../../src/kiro/prompt-cache.js';
 import { ProviderError } from '../../src/kiro/provider-error.js';
 import {
   extractAffinityKey,
@@ -856,5 +857,196 @@ describe('AccountPool in-flight spill (one shared conversation id)', () => {
     const fresh = await inRequest(() => pool.acquireContext({ affinityKey: 'c2' }));
     expect(fresh.ctx.accountId).not.toBe(first.ctx.accountId);
     expect(pool.list().find((a) => a.id === first.ctx.accountId)?.inflight).toBe(2);
+  });
+});
+
+describe('AccountPool content placement (clients without a session id)', () => {
+  // A client without a session id gets a random conversationId on every turn, so the
+  // conversation has no home; the account whose upstream cache holds the prompt's prefix does.
+  const READ = { toolSpecification: { name: 'Read', description: 'read a file', inputSchema: {} } };
+
+  function userMessage(content: string, modelId: string) {
+    return {
+      userInputMessage: {
+        content,
+        modelId,
+        origin: 'KIRO_CLI',
+        images: [],
+        userInputMessageContext: { toolResults: [], tools: [] },
+      },
+    };
+  }
+
+  /** A Kiro conversation body like the converter's, under its own (random) conversationId. */
+  function kiroTurn(
+    conversationId: string,
+    history: unknown[],
+    content: string,
+    modelId = 'claude-opus-5.5',
+  ): string {
+    return JSON.stringify({
+      conversationState: {
+        conversationId,
+        rootConversationId: conversationId,
+        history,
+        currentMessage: {
+          userInputMessage: {
+            content,
+            modelId,
+            origin: 'KIRO_CLI',
+            images: [],
+            userInputMessageContext: { tools: [READ], toolResults: [] },
+          },
+        },
+      },
+    });
+  }
+
+  /** Turn 1, and turn 2 replaying it as history, each under a fresh id. */
+  function twoTurns(modelId = 'claude-opus-5.5', ids = ['sess_turn1', 'sess_turn2']) {
+    const first = kiroTurn(ids[0] as string, [], 'hi there', modelId);
+    const second = kiroTurn(
+      ids[1] as string,
+      [userMessage('hi there', modelId), { assistantResponseMessage: { content: 'hello' } }],
+      'read the file',
+      modelId,
+    );
+    return { first, second };
+  }
+
+  /** One HTTP request through the executor; `keep` leaves its in-flight lease open. */
+  async function serve(
+    executor: RetryExecutor,
+    body: string,
+    keep = false,
+  ): Promise<RequestContext> {
+    const reqCtx: RequestContext = { reqId: 'test', startTime: Date.now() };
+    await requestContextStorage.run(reqCtx, () => executor.execute(makeRequest(body)));
+    if (!keep) reqCtx.poolLease?.release();
+    return reqCtx;
+  }
+
+  function executorFor(pool: AccountPool): RetryExecutor {
+    return new RetryExecutor(pool, makeStubAxios({ status: 200, data: 'ok', headers: {} }).client);
+  }
+
+  beforeEach(() => promptCacheTracker.clear());
+
+  it('second turn without a session id, same prefix: back to the first account (content)', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const executor = executorFor(pool);
+    const { first, second } = twoTurns();
+    const one = await serve(executor, first);
+    const two = await serve(executor, second);
+    expect(two.accountId).toBe(one.accountId);
+    expect(two.poolPick).toBe('content');
+    expect(one.poolPick).toBe('new');
+  });
+
+  it('the content account full: the second turn goes to the other one at once', async () => {
+    const { pool } = makePool(['a', 'b'], { poolMaxInflight: 1 });
+    const executor = executorFor(pool);
+    const { first, second } = twoTurns();
+    const one = await serve(executor, first, true);
+    const two = await serve(executor, second);
+    expect(two.accountId).not.toBe(one.accountId);
+    expect(two.poolPick).toBe('new');
+  });
+
+  it('the content account on hold: the second turn goes to the other one without waiting', async () => {
+    const { pool } = makePool(['a', 'b'], { poolThrottleWaitMs: 5_000 });
+    const executor = executorFor(pool);
+    const { first, second } = twoTurns();
+    const one = await serve(executor, first);
+    pool.reportOutcome(one.accountId, { kind: 'rate_limited', retryAfterSeconds: 30 });
+    const started = Date.now();
+    const two = await serve(executor, second);
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(two.accountId).not.toBe(one.accountId);
+    expect(two.poolPick).toBe('new');
+  });
+
+  it('a different prefix is placed as before (least loaded, new)', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const executor = executorFor(pool);
+    const one = await serve(executor, kiroTurn('sess_x', [], 'hi there'));
+    const other = JSON.parse(kiroTurn('sess_y', [], 'something else'));
+    other.conversationState.currentMessage.userInputMessage.userInputMessageContext.tools = [];
+    const two = await serve(executor, JSON.stringify(other));
+    expect(two.accountId).not.toBe(one.accountId);
+    expect(two.poolPick).toBe('new');
+  });
+
+  it('a shared tool list alone is not a hit: a new conversation is still spread', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const executor = executorFor(pool);
+    const one = await serve(executor, kiroTurn('sess_x', [], 'first conversation'));
+    const two = await serve(executor, kiroTurn('sess_y', [], 'second conversation'));
+    expect(two.accountId).not.toBe(one.accountId);
+    expect(two.poolPick).toBe('new');
+  });
+
+  it('GPT placement ignores content: its cache is per conversationId', async () => {
+    const gpt = 'gpt-5.6-sol';
+    const { first, second } = twoTurns(gpt, ['gpt-conv', 'gpt-conv']);
+    const old = makePool(['a', 'b']).pool;
+    const served = await serve(executorFor(old), first);
+    // A fresh pool (no conversation homes) on the same tracker: account `served` holds the
+    // conversation's prefix but is busier. Claude would go back to it; GPT is placed by load.
+    const { pool } = makePool(['a', 'b']);
+    await inRequest(() => pool.acquireContext({ stayOn: served.accountId }));
+    const two = await serve(executorFor(pool), second);
+    expect(two.accountId).not.toBe(served.accountId);
+    expect(two.poolPick).toBe('new');
+  });
+
+  it('same setup for Claude: back to the busier account that holds the prefix', async () => {
+    const { first, second } = twoTurns('claude-opus-5.5', ['sess_c', 'sess_c']);
+    const old = makePool(['a', 'b']).pool;
+    const served = await serve(executorFor(old), first);
+    const { pool } = makePool(['a', 'b']);
+    await inRequest(() => pool.acquireContext({ stayOn: served.accountId }));
+    const two = await serve(executorFor(pool), second);
+    expect(two.accountId).toBe(served.accountId);
+    expect(two.poolPick).toBe('content');
+  });
+});
+
+describe('AccountPool pick reason on the request context', () => {
+  async function pick(pool: AccountPool, opts: Parameters<AccountPool['acquireContext']>[0]) {
+    const reqCtx: RequestContext = { reqId: 'test', startTime: Date.now() };
+    await requestContextStorage.run(reqCtx, () => pool.acquireContext(opts));
+    return reqCtx;
+  }
+
+  it('sticky for a known conversation, root for a new subagent, moved after a fault', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const first = await pick(pool, { affinityKey: 'conv', rootKey: 'conv' });
+    expect(first.poolPick).toBe('new');
+    expect((await pick(pool, { affinityKey: 'conv', rootKey: 'conv' })).poolPick).toBe('sticky');
+    expect((await pick(pool, { affinityKey: 'sub', rootKey: 'conv' })).poolPick).toBe('root');
+    pool.reportOutcome(first.accountId, { kind: 'quota_exhausted' });
+    const moved = await pick(pool, { affinityKey: 'conv', rootKey: 'conv' });
+    expect(moved.accountId).not.toBe(first.accountId);
+    expect(moved.poolPick).toBe('moved');
+  });
+
+  it('spilled when the home is full and another account is quieter', async () => {
+    const { pool } = makePool(['a', 'b'], { poolMaxInflight: 1 });
+    const home = await pick(pool, { affinityKey: 'root' });
+    const spilled = await pick(pool, { affinityKey: 'root' });
+    expect(spilled.accountId).not.toBe(home.accountId);
+    expect(spilled.poolPick).toBe('spilled');
+  });
+
+  it('a retry on the same account keeps the reason the account was chosen for', async () => {
+    const { pool } = makePool(['a', 'b']);
+    const reqCtx: RequestContext = { reqId: 'test', startTime: Date.now() };
+    await requestContextStorage.run(reqCtx, async () => {
+      const ctx = await pool.acquireContext({ affinityKey: 'conv' });
+      await pool.acquireContext({ affinityKey: 'conv', stayOn: ctx.accountId });
+      await pool.acquireContext({ affinityKey: 'conv' });
+    });
+    expect(reqCtx.poolPick).toBe('new');
   });
 });

@@ -9,7 +9,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import type { RequestLogDraft } from './request-log.js';
+import type { PoolPick, RequestLogDraft } from './request-log.js';
 
 export interface RequestContext {
   /** 8 字符 hex 请求关联 ID */
@@ -33,6 +33,10 @@ export interface RequestContext {
    * onRequest hook), so a streaming response keeps counting until it ends.
    */
   poolLease?: { accountId: string; release(): void };
+  /** Why the pool chose `accountId` (see `PoolPick`); written via `noteRouting`. */
+  poolPick?: PoolPick;
+  /** Whether the client identified its conversation (Claude route only); via `noteRouting`. */
+  hasSession?: boolean;
   /** Set when the HTTP connection closed (done or client gone); a throttle wait stops then. */
   closed?: boolean;
   /** Admin request-log record being filled in; only set on model routes (see `shared/request-log.ts`). */

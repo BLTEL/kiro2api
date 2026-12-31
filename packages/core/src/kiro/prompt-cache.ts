@@ -121,9 +121,35 @@ export function promptShapeOf(body: string): PromptShape | undefined {
   return { model, conversation, hashes: hashed.prefixes, tokens };
 }
 
+/** Cache scope of a prompt: the model, and for GPT its conversation. Accounts are keyed inside it. */
+function scopeOf(shape: PromptShape): string {
+  return `${shape.model}\u0000${shape.conversation ?? ''}`;
+}
+
+/** Index of the longest prefix of `hashes` still cached in `entries`; -1 when none. */
+function longestCached(
+  entries: Map<string, number>,
+  hashes: readonly string[],
+  now: number,
+): number {
+  for (let i = hashes.length - 1; i >= 0; i--) {
+    const expiry = entries.get(hashes[i] as string);
+    if (expiry !== undefined && expiry > now) return i;
+  }
+  return -1;
+}
+
+/** Tokens of segments 0..`last` of `shape`. */
+function prefixTokens(shape: PromptShape, last: number): number {
+  let read = 0;
+  for (let i = 0; i <= last && i < shape.tokens.length; i++) read += shape.tokens[i] as number;
+  return read;
+}
+
 /** Which prompt prefixes each account's upstream cache still holds. */
 export class PromptCacheTracker {
-  readonly #entries = new Map<string, Map<string, number>>();
+  /** scope (`scopeOf`) → account → prefix hash → expiry (ms). */
+  readonly #scopes = new Map<string, Map<string, Map<string, number>>>();
   readonly #ttlMs: number;
 
   constructor(ttlMs = PROMPT_CACHE_TTL_MS) {
@@ -132,29 +158,20 @@ export class PromptCacheTracker {
 
   /** Records that `account` was just sent `shape`; returns what of it the cache already held. */
   serve(account: string, shape: PromptShape, now = Date.now()): PromptCacheHit {
-    const key = `${account}\u0000${shape.model}\u0000${shape.conversation ?? ''}`;
-    let entries = this.#entries.get(key);
+    const scope = scopeOf(shape);
+    let accounts = this.#scopes.get(scope);
+    if (!accounts) {
+      accounts = new Map();
+      this.#scopes.set(scope, accounts);
+    }
+    let entries = accounts.get(account);
     if (!entries) {
       entries = new Map();
-      this.#entries.set(key, entries);
+      accounts.set(account, entries);
     }
 
-    let matched = -1;
-    for (let i = shape.hashes.length - 1; i >= 0; i--) {
-      const expiry = entries.get(shape.hashes[i] as string);
-      if (expiry !== undefined && expiry > now) {
-        matched = i;
-        break;
-      }
-    }
-
-    let read = 0;
-    let total = 0;
-    for (let i = 0; i < shape.tokens.length; i++) {
-      const t = shape.tokens[i] as number;
-      total += t;
-      if (i <= matched) read += t;
-    }
+    const read = prefixTokens(shape, longestCached(entries, shape.hashes, now));
+    const total = prefixTokens(shape, shape.tokens.length - 1);
 
     if (entries.size > 4 * shape.hashes.length + 1000) {
       for (const [hash, expiry] of entries) if (expiry <= now) entries.delete(hash);
@@ -165,25 +182,58 @@ export class PromptCacheTracker {
     return { read, total };
   }
 
+  /**
+   * Per account: tokens of the longest prefix of `shape` its cache still holds, counting only
+   * prefixes that reach past the tool list (segment 0). Every conversation of one client shares
+   * its tool list, so counting that alone would send every new conversation to the same account;
+   * and a first turn is billed at the uncached price anyway (PITFALLS「上游 prompt 缓存与本地记账」).
+   * Read-only: nothing is refreshed or recorded.
+   */
+  cachedPrefixTokens(shape: PromptShape, now = Date.now()): Map<string, number> {
+    const hits = new Map<string, number>();
+    const accounts = this.#scopes.get(scopeOf(shape));
+    if (!accounts) return hits;
+    for (const [account, entries] of accounts) {
+      const last = longestCached(entries, shape.hashes, now);
+      if (last >= 1) hits.set(account, prefixTokens(shape, last));
+    }
+    return hits;
+  }
+
   /** Accounts are keyed by id; a renamed or deleted account simply starts cold. */
   clear(): void {
-    this.#entries.clear();
+    this.#scopes.clear();
   }
 }
 
 export const promptCacheTracker = new PromptCacheTracker();
+
+/**
+ * Accounts whose upstream cache holds a prefix of this prompt, for placing a conversation the pool
+ * has no account for yet (see {@link PromptCacheTracker.cachedPrefixTokens}). Always empty for
+ * GPT: its cache is per conversationId, which is random without a client session and, with one,
+ * already keeps the conversation on its account.
+ */
+export function cachedPrefixTokens(shape: PromptShape): ReadonlyMap<string, number> {
+  if (isGptModelId(shape.model)) return new Map();
+  return promptCacheTracker.cachedPrefixTokens(shape);
+}
 
 /** Single-credential mode has no account id; its one cache is keyed under this. */
 const SINGLE_ACCOUNT = '\u0000single';
 
 /**
  * Called once the upstream accepted a request: notes the hit on the request context (read
- * by {@link localPromptSplit}) and marks the prompt as cached for the account.
+ * by {@link localPromptSplit}) and marks the prompt as cached for the account. `shape` is the
+ * shape of `body`; the executor passes the one it already computed for placing the request.
  */
-export function notePromptServed(accountId: string | undefined, body: string): void {
+export function notePromptServed(
+  accountId: string | undefined,
+  body: string,
+  shape: PromptShape | undefined = promptShapeOf(body),
+): void {
   const ctx = getRequestContext();
   if (!ctx) return;
-  const shape = promptShapeOf(body);
   if (!shape) return;
   ctx.promptCache = promptCacheTracker.serve(accountId ?? SINGLE_ACCOUNT, shape);
   const count = countKiroPrompt(body);

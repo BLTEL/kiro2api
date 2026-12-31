@@ -731,7 +731,7 @@ function userTurnKey(messages: MessagesRequest['messages']): string {
  * 1. String: user_xxx_account__session_00000000-0000-4000-8000-000000000000
  * 2. JSON: {"device_id":"...","account_uuid":"...","session_id":"UUID"}
  */
-function extractSessionId(userId: string): string | undefined {
+export function extractSessionId(userId: string): string | undefined {
   // Try JSON first
   try {
     const json = JSON.parse(userId);

@@ -85,7 +85,7 @@ import { noteThrottleRetry } from '../shared/request-log.js';
 import { DIRECT_EGRESS, egressHttp, egressOf, markEgressDown } from './egress.js';
 import type { KiroCredentials } from './model/credentials.js';
 import { stripReasoningContent } from './model/requests/kiro.js';
-import { notePromptServed } from './prompt-cache.js';
+import { notePromptServed, promptShapeOf } from './prompt-cache.js';
 import {
   classifyErrorBody,
   isBearerTokenInvalidBody,
@@ -252,6 +252,8 @@ export class RetryExecutor {
     const affinityKey = extractAffinityKey(req.body);
     const rootKey = extractRootKey(req.body);
     const model = extractModelId(req.body);
+    // Parsed once: the pool places the request by it and the cache accounting records it.
+    const promptShape = promptShapeOf(req.body);
     const exclude = new Set<string>();
     const capacity = this.tokenManager.failoverCapacity(model);
     const budget = this.tokenManager.throttleBudgetMs?.() ?? 0;
@@ -268,11 +270,14 @@ export class RetryExecutor {
       try {
         const response = await this.executeOnAccount(
           req,
-          { affinityKey, rootKey, exclude, model, stayOn, deadline },
+          { affinityKey, rootKey, exclude, model, stayOn, deadline, promptShape },
           used,
         );
         this.tokenManager.reportOutcome(used.ctx?.accountId, { kind: 'success', model });
-        notePromptServed(used.ctx?.accountId, used.body ?? req.body);
+        // The signature strip-retry sends a different body; only then is the shape parsed again.
+        const servedBody = used.body ?? req.body;
+        const servedShape = servedBody === req.body ? promptShape : promptShapeOf(servedBody);
+        if (servedShape) notePromptServed(used.ctx?.accountId, servedBody, servedShape);
         if (throttled > 0) {
           getLogger().info({
             msg: 'throttle retry succeeded on the same account',

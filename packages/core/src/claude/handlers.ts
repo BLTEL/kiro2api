@@ -15,12 +15,13 @@ import type { KiroProvider } from '../kiro/provider.js';
 import type { HookBus } from '../plugin-host/index.js';
 import { getLogger } from '../shared/logger.js';
 import { getRequestContext } from '../shared/request-context.js';
-import { noteRequestLog } from '../shared/request-log.js';
+import { noteRequestLog, noteRouting } from '../shared/request-log.js';
 import { countAllTokens } from '../token.js';
 import {
   ConversionError,
   type ConversionResult,
   convertRequest,
+  extractSessionId,
   reasoningLogFields,
   responseThinkingEnabled,
   toKiroRequest,
@@ -103,6 +104,13 @@ export function createPostMessages(deps: PostMessagesDeps) {
     };
 
     log.info({ msg: 'POST /claude/v1/messages', model: payload.model, ...requestMeta });
+
+    // 客户端有没有标出会话(请求日志 has_session):Claude Code 的 session 在 metadata.user_id 里。
+    const metadataSession =
+      typeof payload.metadata?.user_id === 'string'
+        ? extractSessionId(payload.metadata.user_id)
+        : undefined;
+    noteRouting({ hasSession: metadataSession !== undefined });
 
     const provider = deps.kiroProvider;
 
