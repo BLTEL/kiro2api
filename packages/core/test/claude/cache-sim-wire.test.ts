@@ -617,6 +617,57 @@ describe('fixed_ratio 模式接上 wire', () => {
   });
 });
 
+describe('非 Claude 模型一律不模拟(两种模式都是)', () => {
+  /** 走 Claude 路由的 GPT 模型:端点是 Claude 的,模型不是。 */
+  const gpt = (stream: boolean) => ({ ...body(stream, 3), model: 'gpt-5.6-sol' });
+  const claude = (stream: boolean) => body(stream, 3);
+
+  for (const mode of ['prefix', 'fixed_ratio'] as const) {
+    it(`${mode}:Claude 路由上的 GPT 请求,usage 和 off 时逐字节一致`, async () => {
+      await start();
+      initCacheSim({ mode: 'off' });
+      const off = normalize(await postRead('/claude/v1/messages', SYSTEM_KEY, gpt(false)));
+
+      initCacheSim({ mode, readRatio: 0.8 });
+      const on = normalize(await postRead('/claude/v1/messages', SYSTEM_KEY, gpt(false)));
+
+      expect(on).toBe(off);
+      expect(JSON.parse(on).usage).not.toHaveProperty('cache_creation');
+    });
+
+    it(`${mode}:流式的 GPT 请求同样照旧`, async () => {
+      await start();
+      initCacheSim({ mode: 'off' });
+      const off = normalize(
+        (await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, gpt(true)))).body,
+      );
+      initCacheSim({ mode, readRatio: 0.8 });
+      const on = normalize(
+        (await streamUsages(await post('/claude/v1/messages', SYSTEM_KEY, gpt(true)))).body,
+      );
+      expect(on).toBe(off);
+    });
+
+    it(`${mode}:同一请求换成 Claude 模型就正常模拟(证明上面不是空转)`, async () => {
+      await start();
+      initCacheSim({ mode, readRatio: 0.8 });
+      const usage = JSON.parse(
+        await postRead('/claude/v1/messages', SYSTEM_KEY, claude(false)),
+      ).usage;
+      expect(usage).toHaveProperty('cache_creation');
+      if (mode === 'fixed_ratio') expect(usage.input_tokens).toBe(2);
+      else expect(usage.cache_creation_input_tokens).toBeGreaterThan(0);
+    });
+
+    it(`${mode}:GPT 请求的 cache_sim 列记 unsupported_model`, async () => {
+      const app = await start();
+      initCacheSim({ mode, readRatio: 0.8 });
+      await postRead('/claude/v1/messages', SYSTEM_KEY, gpt(false));
+      expect(app.entries.at(-1)?.cacheSim).toBe('unsupported_model');
+    });
+  }
+});
+
 describe('两种模式的对照(同一个两轮对话)', () => {
   it('prefix 看 cache_control 分首轮 / 次轮,fixed_ratio 每轮同一比例', async () => {
     await start();

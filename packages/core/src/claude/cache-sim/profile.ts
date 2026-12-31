@@ -436,10 +436,38 @@ export function buildCacheSimProfile(body: unknown): CacheSimPlan {
   }
 }
 
-function buildProfile(body: unknown): CacheSimPlan {
-  if (!isRecord(body) || typeof body.model !== 'string') return skip('invalid_body');
+export type CacheSimModelCheck =
+  | { readonly kind: 'claude'; readonly model: string }
+  | { readonly kind: 'skip'; readonly reason: 'invalid_body' | 'unsupported_model' };
+
+/**
+ * Whether the simulation may apply to a request at all, by its model alone — the **single**
+ * definition of that question, shared by {@link buildCacheSimProfile} and by the `fixed_ratio`
+ * mode, which needs the verdict without paying for a profile (`cache-sim/meter.ts`). A second
+ * copy of this predicate is how `fixed_ratio` leaked onto GPT requests that came in over the
+ * Claude route.
+ *
+ * Cheap and total: a string compare over `mapModel`, which returns `undefined` for a name it
+ * does not know rather than throwing.
+ */
+export function checkCacheSimModel(body: unknown): CacheSimModelCheck {
+  if (!isRecord(body) || typeof body.model !== 'string') {
+    return { kind: 'skip', reason: 'invalid_body' };
+  }
   const model = mapModel(body.model);
-  if (model === undefined || !model.startsWith('claude-')) return skip('unsupported_model');
+  // GPT is served over this same route but caches per conversationId, so neither mode's figures
+  // describe it (issue #4 非目标).
+  if (model === undefined || !model.startsWith('claude-')) {
+    return { kind: 'skip', reason: 'unsupported_model' };
+  }
+  return { kind: 'claude', model };
+}
+
+function buildProfile(body: unknown): CacheSimPlan {
+  if (!isRecord(body)) return skip('invalid_body');
+  const check = checkCacheSimModel(body);
+  if (check.kind === 'skip') return skip(check.reason);
+  const model = check.model;
 
   const collected = collectSegments(body);
   if (typeof collected === 'string') return skip(collected);

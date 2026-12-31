@@ -193,10 +193,29 @@ describe('请求日志的 cache_sim 列', () => {
     expect(freezeCacheSim(body(true), 'system')?.reason).toBe('prefix');
   });
 
-  it('prefix 下不模拟时记的是原因,不是模式名', () => {
-    initCacheSim({ mode: 'prefix' });
-    expect(freezeCacheSim({ ...body(true), model: 'gpt-5.6-sol' }, 'system')?.reason).toBe(
-      'unsupported_model',
-    );
+  it('不模拟时记的是原因,不是模式名(两种模式都是)', () => {
+    const gpt = { ...body(true), model: 'gpt-5.6-sol' };
+    for (const mode of ['prefix', 'fixed_ratio'] as const) {
+      initCacheSim({ mode, readRatio: 0.8 });
+      expect(freezeCacheSim(gpt, 'system')?.reason, mode).toBe('unsupported_model');
+    }
+  });
+});
+
+describe('非 Claude 模型:fixed_ratio 也必须按模型过滤', () => {
+  const gpt = { model: 'gpt-5.6-sol', max_tokens: 64, messages: [{ role: 'user', content: LONG }] };
+
+  it('GPT 请求冻结后,这个请求拿不到模拟值', () => {
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const freeze = freezeCacheSim(gpt, 'system');
+    expect(freeze?.reason).toBe('unsupported_model');
+    expect(freeze?.simulate).toBe(false);
+  });
+
+  it('Claude 请求照常模拟', () => {
+    initCacheSim({ mode: 'fixed_ratio', readRatio: 0.8 });
+    const freeze = freezeCacheSim(body(false), 'system');
+    expect(freeze?.reason).toBe('fixed_ratio');
+    expect(freeze?.simulate).toBe(true);
   });
 });

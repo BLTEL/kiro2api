@@ -47,6 +47,7 @@ import {
   type CacheSimSkipReason,
   type CacheSplit,
   cacheSplit,
+  checkCacheSimModel,
   findCacheHit,
 } from './profile.js';
 import type { CacheTtl } from './protocol.js';
@@ -139,9 +140,9 @@ function now(): number {
   return Date.now() + clockOffsetMs;
 }
 
-export function cacheSimMode(): CacheSimMode {
-  return mode;
-}
+// 故意不导出「当前是什么模式」的访问器:调用方真正要问的永远是「**这个请求**要不要模拟」,
+// 那是每请求的事实,只能从 `freezeCacheSim` 的 `simulate` 读(见 `CacheSimFreeze`)。
+// 导出模式访问器的那一版,正是靠它让 fixed_ratio 漏到了 Claude 路由上的 GPT 请求。
 
 /** The ledger scope of a request: its client key, or the system key's shared one. */
 export function cacheSimScope(clientKeyId: string | undefined): string {
@@ -323,13 +324,21 @@ function writesByTtl(profile: CacheSimProfile, read: number): CacheWriteByTtl {
   return { ephemeral5m, ephemeral1h };
 }
 
-/** What freezing a request produced: the snapshot, or why there is none. */
+/**
+ * What freezing a request produced. **`simulate` is the single answer to «does the simulation
+ * apply to this request», for both modes.** The wire asks this freeze and nothing else: asking
+ * the global mode instead is how `fixed_ratio` once applied itself to GPT requests arriving over
+ * the Claude route, which `prefix` never did because its profile rejects a non-Claude model.
+ */
 export interface CacheSimFreeze {
-  /** Only `prefix` produces one; `fixed_ratio` needs no lookup. */
+  /** Whether this request's usage is simulated at all. False = the gateway's own accounting. */
+  readonly simulate: boolean;
+  /** Only `prefix` produces one; `fixed_ratio` needs no lookup and leaves it undefined. */
   readonly snapshot: CacheSimSnapshot | undefined;
   /**
-   * The request log's `cache_sim` column: the mode that applied (`prefix` / `fixed_ratio`), or,
-   * under `prefix`, why this request is not simulated after all.
+   * The request log's `cache_sim` column: the mode that applied (`prefix` / `fixed_ratio`), or
+   * why this request is not simulated after all (`unsupported_model` for GPT, and under
+   * `prefix` also the profile's other reasons).
    */
   readonly reason: CacheSimMode | CacheSimSkipReason;
 }
@@ -337,16 +346,24 @@ export interface CacheSimFreeze {
 /**
  * This request's lookup, frozen. Read-only: nothing is renewed and nothing is written, so a
  * request that fails leaves no trace and a retry of the same request sees the same numbers.
- * Call it once per request, before dispatch; `undefined` in mode `off`, and a snapshot-less
- * freeze under `fixed_ratio` (no lookup needed) or when `prefix` cannot simulate the request
- * (see {@link CacheSimSkipReason}), in which case the caller keeps the gateway's own accounting.
+ * Call it once per request, before dispatch; `undefined` in mode `off`.
+ *
+ * Both modes first pass the model gate ({@link checkCacheSimModel}, the same one
+ * `buildCacheSimProfile` uses). `fixed_ratio` stops there — it needs no profile and no ledger —
+ * while `prefix` goes on to build the profile and look its prefixes up.
  */
 export function freezeCacheSim(body: unknown, scope: string): CacheSimFreeze | undefined {
   if (mode === 'off') return undefined;
+  const check = checkCacheSimModel(body);
+  if (check.kind === 'skip') {
+    return { simulate: false, snapshot: undefined, reason: check.reason };
+  }
   // fixed_ratio 只用总量:不解析请求体、不查账本,所以没有快照可冻。
-  if (mode === 'fixed_ratio') return { snapshot: undefined, reason: 'fixed_ratio' };
+  if (mode === 'fixed_ratio') return { simulate: true, snapshot: undefined, reason: 'fixed_ratio' };
   const plan = buildCacheSimProfile(body);
-  if (plan.kind !== 'simulate') return { snapshot: undefined, reason: plan.reason };
+  if (plan.kind !== 'simulate') {
+    return { simulate: false, snapshot: undefined, reason: plan.reason };
+  }
   const { profile } = plan;
   const at = now();
   const hit = findCacheHit(
@@ -355,6 +372,7 @@ export function freezeCacheSim(body: unknown, scope: string): CacheSimFreeze | u
   );
   const split = cacheSplit(profile, hit);
   return {
+    simulate: true,
     reason: 'prefix',
     snapshot: {
       scope,
@@ -396,16 +414,24 @@ export function freezeRequestCacheSim(body: unknown, clientKeyId: string | undef
   if (freeze) perRequest.set(ctx, freeze);
 }
 
-/** This request's frozen lookup; `undefined` when it is not simulated. */
-export function requestCacheSim(): CacheSimSnapshot | undefined {
+/**
+ * This request's freeze, or `undefined` when there is none (mode `off`, or no request context).
+ * The wire reads `simulate` from it to decide whether to simulate at all — see
+ * {@link CacheSimFreeze}; never re-derive that from the configured mode.
+ */
+export function requestCacheSimFreeze(): CacheSimFreeze | undefined {
   const ctx = getRequestContext();
-  return ctx === undefined ? undefined : perRequest.get(ctx)?.snapshot;
+  return ctx === undefined ? undefined : perRequest.get(ctx);
 }
 
-/** The request log's `cache_sim` column for this request: `on`, the skip reason, or unset. */
+/** This request's frozen `prefix` lookup; `undefined` under `fixed_ratio` and when not simulated. */
+export function requestCacheSim(): CacheSimSnapshot | undefined {
+  return requestCacheSimFreeze()?.snapshot;
+}
+
+/** The request log's `cache_sim` column: the mode that applied, the skip reason, or unset. */
 export function requestCacheSimReason(): string | undefined {
-  const ctx = getRequestContext();
-  return ctx === undefined ? undefined : perRequest.get(ctx)?.reason;
+  return requestCacheSimFreeze()?.reason;
 }
 
 /** Commits this request's frozen lookup; see {@link commitCacheSimSnapshot} for when to call it. */
@@ -533,6 +559,10 @@ export function scaleCacheSimSplit(snapshot: CacheSimSnapshot, total: number): C
 /**
  * The `fixed_ratio` mode's usage for a prompt of `total` tokens, or `undefined` in any other
  * mode. No ledger, no `cache_control`, no prefix hashes: the prompt is simply apportioned.
+ *
+ * ★ Says nothing about whether *this request* should be simulated — it cannot, it never sees the
+ * request. Only call it for a request whose freeze said `simulate` ({@link CacheSimFreeze});
+ * calling it off the global mode applies it to GPT requests on the Claude route.
  *
  * `input_tokens` is 2 — the reference implementation's value, and two is what Anthropic charges
  * as fresh input on a turn that read everything else from cache. Below that the whole prompt is

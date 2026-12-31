@@ -19,9 +19,8 @@ import { noteFirstToken, noteRequestLog } from '../shared/request-log.js';
 import { countUpstreamTokens, hiddenReasoningTokens, TokenTally } from '../token.js';
 import {
   type CacheSimUsage,
-  cacheSimMode,
   fixedRatioUsage,
-  requestCacheSim,
+  requestCacheSimFreeze,
   scaleCacheSimSplit,
 } from './cache-sim/meter.js';
 import { clientModelHasEncryptedReasoning, mapModel, resolveContextUsage } from './converter.js';
@@ -134,13 +133,16 @@ function simulatedUsage(
   split: LocalPromptSplit | undefined,
   fallbackTotal: number,
 ): CacheSimUsage | undefined {
-  const snapshot = requestCacheSim();
-  // 两种模式都在这里落地,`off` 时两个分支都给 undefined → wire 逐字节照旧。
-  if (snapshot === undefined && cacheSimMode() !== 'fixed_ratio') return undefined;
+  // ★ 「这个请求要不要模拟」只问本请求的冻结结果(`simulate`),**绝不**退回去问全局模式:
+  // 模式是进程级的,而「该不该模拟」是每请求的(非 Claude 模型一律不模拟)。`fixed_ratio`
+  // 曾经只看全局模式,于是走 Claude 路由的 GPT 请求也被改了 usage。见 `CacheSimFreeze`。
+  const freeze = requestCacheSimFreeze();
+  if (freeze?.simulate !== true) return undefined;
   const total = split
     ? split.inputTokens + split.cacheReadTokens + split.cacheWriteTokens
     : fallbackTotal;
   // fixed_ratio 不看请求内容,只按比例切总量;prefix 用冻结的快照定比例。
+  const { snapshot } = freeze;
   return snapshot === undefined ? fixedRatioUsage(total) : scaleCacheSimSplit(snapshot, total);
 }
 
