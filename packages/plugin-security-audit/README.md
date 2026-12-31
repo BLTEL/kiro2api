@@ -13,6 +13,8 @@
 5. **结论缓存**：内存 Map，按插入顺序淘汰；阈值、接口地址或模型变化会清空。
 6. **审核接口**：`POST {API_BASE_URL}/v1/moderations`（OpenAI 形状）。送审文字去掉 `<system-reminder>` 开头的 text 块后截到 `MAX_TEXT_CHARS` 个码点。请求不走号池出口，只直连或用 `API_PROXY_URL` 单独配置的代理，不读 HTTP(S)_PROXY；响应体不记日志。
 
+`KEYWORD_MODE` 默认 `keyword_and_api`；`keyword_only` 只跑本地关键词/凭据、不调审核接口；`api_only` 跳过全部本地规则（包括凭据扫描）、只调审核接口。`API_TIMEOUT_MS` 应小于 host 的 10 秒请求前审核超时；`>=10000` 时 host 会先按放行处理，`FAIL_MODE=closed` 也不生效。
+
 命中后：`MODE=observe`（默认）只记录、放行，审核接口在后台队列里查（等待 1000 条、4 个 worker，满了记 `skip:queue_full`）；`MODE=pre_block` 同步等待审核并回 `REJECT_STATUS` / `REJECT_MESSAGE`（默认 400 + 中性文案）。审核接口失败默认放行（`FAIL_MODE=open`），可改成 `closed` 拒绝；`observe` 永远放行。`pre_block` 的审核调用最多 `API_MAX_INFLIGHT` 个在飞，满了记 `inflight_full`、不排队。
 
 ## 关键真相源

@@ -34,6 +34,10 @@ export const DEFAULT_FAIL_MODE: FailMode = 'open';
 const MODE_VALUES: readonly AuditMode[] = ['observe', 'pre_block'];
 const KEYWORD_MODE_VALUES: readonly KeywordMode[] = ['keyword_and_api', 'keyword_only', 'api_only'];
 const FAIL_MODE_VALUES: readonly FailMode[] = ['open', 'closed'];
+/** Host `REQUEST_AUDIT_TIMEOUT_MS`; a plugin timeout at/after this is cut off by the host and allowed. */
+const HOST_AUDIT_TIMEOUT_MS = 10_000;
+/** The host silently turns these audit statuses into 400; reject them in config instead of lying. */
+const FORBIDDEN_REJECT_STATUSES: ReadonlySet<number> = new Set([401, 403, 408, 409, 429]);
 
 export interface AuditConfig {
   readonly enabled: boolean;
@@ -175,6 +179,36 @@ function parseProxyUrl(raw: string | undefined, logger: PluginLogger): string {
   }
 }
 
+function parseRejectStatus(raw: string | undefined, logger: PluginLogger): number {
+  const status = parseIntegerValue(raw, 400, 400, 499, 'REJECT_STATUS', logger);
+  if (FORBIDDEN_REJECT_STATUSES.has(status)) {
+    logger.warn(
+      { env: envName('REJECT_STATUS'), fallback: 400, forbidden: '401,403,408,409,429' },
+      'plugin-security-audit: REJECT_STATUS would be normalized to 400 by the host, using default',
+    );
+    return 400;
+  }
+  return status;
+}
+
+function parseApiTimeoutMs(raw: string | undefined, logger: PluginLogger): number {
+  const timeoutMs = parseIntegerValue(
+    raw,
+    DEFAULT_API_TIMEOUT_MS,
+    100,
+    30_000,
+    'API_TIMEOUT_MS',
+    logger,
+  );
+  if (timeoutMs >= HOST_AUDIT_TIMEOUT_MS) {
+    logger.warn(
+      { env: envName('API_TIMEOUT_MS'), host_audit_timeout_ms: HOST_AUDIT_TIMEOUT_MS },
+      'plugin-security-audit: API_TIMEOUT_MS is not shorter than the host audit timeout; the host will allow the request on timeout even with FAIL_MODE=closed',
+    );
+  }
+  return timeoutMs;
+}
+
 function parseThresholds(
   raw: string | undefined,
   logger: PluginLogger,
@@ -251,14 +285,7 @@ export function parseConfig(env: NodeJS.ProcessEnv, logger: PluginLogger): Audit
       'CREDENTIAL_SCAN_MIN_INDICATORS',
       logger,
     ),
-    rejectStatus: parseIntegerValue(
-      env[envName('REJECT_STATUS')],
-      400,
-      400,
-      499,
-      'REJECT_STATUS',
-      logger,
-    ),
+    rejectStatus: parseRejectStatus(env[envName('REJECT_STATUS')], logger),
     rejectMessage:
       rejectMessageRaw == null || rejectMessageRaw === ''
         ? DEFAULT_REJECT_MESSAGE
@@ -271,17 +298,10 @@ export function parseConfig(env: NodeJS.ProcessEnv, logger: PluginLogger): Audit
       'MAX_TEXT_CHARS',
       logger,
     ),
-    apiKey: env[envName('API_KEY')] ?? '',
+    apiKey: env[envName('API_KEY')]?.trim() ?? '',
     apiBaseUrl: parseBaseUrl(env[envName('API_BASE_URL')], logger),
     apiModel: apiModelRaw == null || apiModelRaw === '' ? DEFAULT_API_MODEL : apiModelRaw,
-    apiTimeoutMs: parseIntegerValue(
-      env[envName('API_TIMEOUT_MS')],
-      DEFAULT_API_TIMEOUT_MS,
-      100,
-      30_000,
-      'API_TIMEOUT_MS',
-      logger,
-    ),
+    apiTimeoutMs: parseApiTimeoutMs(env[envName('API_TIMEOUT_MS')], logger),
     apiMaxInflight: parseIntegerValue(
       env[envName('API_MAX_INFLIGHT')],
       DEFAULT_API_MAX_INFLIGHT,

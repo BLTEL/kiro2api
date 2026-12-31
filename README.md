@@ -142,6 +142,8 @@ New API：新建一个「Anthropic Claude」类型的渠道，填上面的 Claud
 
 命中后：`MODE=observe`（默认）只记录、放行，审核接口在后台查（队列 1000 条、4 个 worker）；`MODE=pre_block` 同步等待审核，命中回 400（`REJECT_STATUS` / `REJECT_MESSAGE` 可改，文案应中性）。审核接口失败默认放行（`FAIL_MODE=open`），可改成 `closed` 拒绝。审核接口判出的命中会记入 hash 黑名单并缓存，之后同样的文字不再调审核接口。日志和持久化只记结论、类别和文字哈希前 12 位，不存原文。
 
+`KEYWORD_MODE` 默认 `keyword_and_api`；`keyword_only` 只跑本地关键词/凭据、不调审核接口；`api_only` 跳过全部本地规则（包括凭据扫描）、只调审核接口。`API_TIMEOUT_MS` 要小于 host 的 10 秒审核超时；配到 10 秒及以上时 host 会先按放行处理，`FAIL_MODE=closed` 也不会拒绝。
+
 开启审核接口意味着本轮用户文字会发给配置的第三方服务；启用前确认提供方和数据使用要求。全部配置与默认值见 `.env.example` 的 security-audit 一节。
 
 回滚：设 `KIRO2CLAUDE_SECURITY_AUDIT_ENABLED=false` 重启；`DB_FILE` 是单独的 SQLite 文件，可以直接删除。

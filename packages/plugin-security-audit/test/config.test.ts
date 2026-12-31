@@ -191,6 +191,27 @@ describe('parseConfig', () => {
     expect(warnings.length).toBeGreaterThanOrEqual(7);
   });
 
+  it('rejects REJECT_STATUS values the host rewrites to 400', () => {
+    const { logger, warnings } = createLogger();
+    for (const status of ['401', '403', '408', '409', '429']) {
+      const config = parseConfig({ KIRO2CLAUDE_SECURITY_AUDIT_REJECT_STATUS: status }, logger);
+      expect(config.rejectStatus).toBe(400);
+    }
+    expect(warnings.length).toBe(5);
+  });
+
+  it('warns when API_TIMEOUT_MS is not shorter than the host audit timeout', () => {
+    const { logger, warnings } = createLogger();
+    const config = parseConfig({ KIRO2CLAUDE_SECURITY_AUDIT_API_TIMEOUT_MS: '10000' }, logger);
+    expect(config.apiTimeoutMs).toBe(10_000);
+    expect(
+      warnings.some(
+        (warning) =>
+          (warning as { host_audit_timeout_ms?: number }).host_audit_timeout_ms === 10_000,
+      ),
+    ).toBe(true);
+  });
+
   it('every moderation category has a default threshold in [0, 1]', () => {
     const keys = Object.keys(DEFAULT_MODERATION_THRESHOLDS) as ModerationCategory[];
     expect(keys.sort()).toEqual([...MODERATION_CATEGORIES].sort());

@@ -69,7 +69,10 @@ class SecurityAuditPlugin extends BasePlugin {
           thresholds: config.thresholds,
         }),
       });
-      const blacklist = new HashBlacklist({ filePath: config.dbFile, logger: ctx.logger });
+      const blacklist = new HashBlacklist({
+        filePath: config.hashBlacklist ? config.dbFile : '',
+        logger: ctx.logger,
+      });
       const observeQueue = new ObserveQueue({
         capacity: OBSERVE_QUEUE_CAPACITY,
         workers: OBSERVE_QUEUE_WORKERS,

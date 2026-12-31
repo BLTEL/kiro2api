@@ -124,7 +124,6 @@ function looksLikeValue(token: string): boolean {
   // Mixed-case with a digit/symbol (A1b2C3), letters + digits (hunter2), numeric-only.
   if (letterClasses >= 2 && (digit || symbol)) return true;
   if (letterClasses >= 1 && digit) return true;
-  if (digit) return true;
   // Long random-looking letter runs (passphrases); plain English words are not enough.
   if (token.length >= 24) {
     const unique = new Set(token).size;
@@ -172,11 +171,17 @@ export function scanCredentials(text: string, minIndicators: number): Credential
 
   const evaluate = (candidate: Candidate): number => {
     const valueLike = looksLikeValue(candidate.token);
-    if (!candidate.format && !valueLike) return 0;
+    const bound = isDirectlyBound(text, candidate.start);
+    // Pure digits are not a value signal by themselves ("token budget is 200000"
+    // must not match). They only count when directly bound to the credential
+    // word ("password: 123456").
+    if (!candidate.format && !valueLike && !(bound && /^\d{6,}$/.test(candidate.token))) {
+      return 0;
+    }
     let indicators = 0;
     if (candidate.format) indicators++;
     if (valueLike) indicators++;
-    if (isDirectlyBound(text, candidate.start)) indicators++;
+    if (bound) indicators++;
     if (hasCredentialWordNear(text, candidate.start, candidate.end)) indicators++;
     return indicators;
   };

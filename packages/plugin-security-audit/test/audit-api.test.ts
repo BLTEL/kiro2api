@@ -159,6 +159,23 @@ describe('moderation pipeline — pre_block', () => {
     expect(moderate).not.toHaveBeenCalled();
   });
 
+  it('does not cache an API failure', async () => {
+    const moderate = vi.fn(
+      async (): Promise<ModerationOutcome> => ({
+        kind: 'error',
+        reason: 'timeout',
+        status: undefined,
+      }),
+    );
+    const { runtime, cache } = makeRuntime(moderate);
+    const text = 'text';
+    const { handler } = handlerFor(PRE_BLOCK, runtime);
+    expect(await handler(event([text]))).toEqual({ action: 'allow', label: 'error:timeout' });
+    expect(await handler(event([text]))).toEqual({ action: 'allow', label: 'error:timeout' });
+    expect(moderate).toHaveBeenCalledTimes(2);
+    expect(cache.get(auditHash([text], 12_000))).toBeUndefined();
+  });
+
   it('a clean moderation verdict is cached and allows the request', async () => {
     const moderate = vi.fn(
       async (): Promise<ModerationOutcome> => ({

@@ -73,6 +73,26 @@ describe('parseKeywordSource', () => {
     expect(set.find('这里有暴力恐怖内容')).toEqual({ category: 'category' });
   });
 
+  it('follows failure links through overlapping prefixes and suffixes', () => {
+    const { logger } = createLogger();
+    const set = parseKeywordSource(
+      JSON.stringify({
+        she: ['she'],
+        he: ['he'],
+        hers: ['hers'],
+        his: ['his'],
+        theirs: ['theirs'],
+      }),
+      logger,
+    );
+    expect(set.find('ushers')).toEqual({ category: 'she' });
+    expect(set.find('theirs')).toEqual({ category: 'he' });
+    expect(set.find('his')).toEqual({ category: 'his' });
+    expect(set.find('hers')).toEqual({ category: 'he' });
+    expect(set.find('hello')).toEqual({ category: 'he' });
+    expect(set.find('xyz')).toBeUndefined();
+  });
+
   it('EMPTY_KEYWORD_SET never matches', () => {
     expect(EMPTY_KEYWORD_SET.size).toBe(0);
     expect(EMPTY_KEYWORD_SET.find('anything')).toBeUndefined();

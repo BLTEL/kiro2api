@@ -12,6 +12,7 @@ describe('credential scan — positives', () => {
   it.each([
     ['bound password', 'password=hunter2'],
     ['Chinese bound password', '密码：abc123'],
+    ['bound numeric password', 'password: 123456'],
     ['ASCII key bound to field', 'api_key = "abc123def"'],
     ['API key in prose', 'use this token: abc123def'],
     ['multiline assignment', 'token =\n  abc123def'],
@@ -37,6 +38,7 @@ describe('credential scan — negatives', () => {
     ['repeated placeholder', `sk-${'x'.repeat(30)}`],
     ['Chinese field discussion', '这里讨论密码字段怎么命名'],
     ['clean prose', 'the weather is nice today'],
+    ['numeric budget near token word', 'Our token budget is 200000.'],
   ])('%s', (_name, text) => {
     expect(scanCredentials(text, 2).hit).toBe(false);
   });
