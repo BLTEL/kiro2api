@@ -208,10 +208,13 @@ const AUDIT = {
  *
  * A period is one upstream quota cycle, told apart by `quota.resetsAt` (upstream
  * `nextDateReset`, which moves to the next reset when the cycle rolls over). On the first
- * query, or when the reset time changes, counting restarts: the baseline becomes the upstream
- * usage now and our count starts from 0. Credits billed between the rollover and that query
- * are then in the baseline, so a rollover is never taken for use elsewhere. Without a reset
- * time from the upstream the period never changes.
+ * query, when the reset time changes, or when the upstream usage falls below the baseline,
+ * counting restarts: the baseline becomes the upstream usage now and our count starts from 0.
+ * Credits billed between the rollover and that query are then in the baseline, so a rollover
+ * is never taken for use elsewhere. Usage below the baseline can only mean the count started
+ * over: a rollover the upstream gave no reset time for, or extra credits that expired or are
+ * no longer active and took their usage out of the total. Kept counting, the gap would stay
+ * negative and hide use elsewhere for the rest of the period.
  */
 export function auditCredits(
   audit: CreditAudit,
@@ -222,7 +225,7 @@ export function auditCredits(
   const upstream = quota.current + (quota.extra?.current ?? 0);
   const at = new Date(now).toISOString();
   const period = audit.period;
-  if (!period || period.resetsAt !== quota.resetsAt) {
+  if (!period || period.resetsAt !== quota.resetsAt || upstream < period.baseline) {
     const wasMarked = audit.usedElsewhere;
     audit.period = {
       baseline: upstream,

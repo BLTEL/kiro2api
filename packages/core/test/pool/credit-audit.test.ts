@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
-import type { UsageLimitsResponse } from '../../src/kiro/model/usage-limits.js';
+import type { Bonus, UsageLimitsResponse } from '../../src/kiro/model/usage-limits.js';
 import { SingleTokenManager } from '../../src/kiro/token-manager.js';
 import type { Config } from '../../src/model/config.js';
 import { AccountPool } from '../../src/pool/account-pool.js';
@@ -64,6 +64,25 @@ function usage(current: number, resetSec: number, limit = 10_000): UsageLimitsRe
       },
     ],
   };
+}
+
+/** A quota answer without any reset time (no `nextDateReset`), optionally with extra grants. */
+function usageWithoutReset(current: number, bonuses: Bonus[] = []): UsageLimitsResponse {
+  return {
+    usageBreakdownList: [
+      {
+        currentUsage: current,
+        currentUsageWithPrecision: current,
+        usageLimit: 10_000,
+        usageLimitWithPrecision: 10_000,
+        bonuses,
+      },
+    ],
+  };
+}
+
+function bonus(used: number, expiresAt: number, status = 'ACTIVE'): Bonus {
+  return { currentUsage: used, usageLimit: 500, status, expiresAt };
 }
 
 let dir: string;
@@ -216,6 +235,50 @@ describe('credit audit: our count against the upstream one', () => {
     quota.mockResolvedValue(usage(0, reset + 30 * DAY_S));
     await pool.refreshQuota('a');
     expect(auditOf(pool)).toMatchObject({ baseline: 0, strikes: 0, usedElsewhere: false });
+  });
+
+  it('without a reset time from the upstream, usage falling below the baseline starts a new period', async () => {
+    const { pool } = makePool(['a']);
+    quota.mockResolvedValue(usageWithoutReset(100));
+    await pool.refreshQuota('a');
+    pool.recordCredits('a', 50);
+    quota.mockResolvedValue(usageWithoutReset(150));
+    await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({ baseline: 100, lastCheck: { gap: 0 } });
+
+    // Next month: the upstream counts from 0 again (20 already used), and says no reset time.
+    quota.mockResolvedValue(usageWithoutReset(20));
+    await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({
+      baseline: 20,
+      periodCredits: 0,
+      lastCheck: { upstream: 20, ours: 0, gap: 0 },
+      strikes: 0,
+    });
+    // Use elsewhere in the new month is seen again.
+    pool.recordCredits('a', 10);
+    quota.mockResolvedValue(usageWithoutReset(70));
+    await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 40 }, strikes: 1 });
+  });
+
+  it('extra credits whose usage drops out of the upstream total start a new period and clear the mark', async () => {
+    const { pool } = makePool(['a']);
+    const later = nowS() + 10 * DAY_S;
+    quota.mockResolvedValue(usageWithoutReset(0, [bonus(80, later)]));
+    await pool.refreshQuota('a');
+    quota.mockResolvedValue(usageWithoutReset(0, [bonus(200, later)]));
+    for (let i = 0; i < 3; i++) await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({ baseline: 80, usedElsewhere: true });
+
+    // The grant is no longer active: its 200 used are gone from the upstream total.
+    quota.mockResolvedValue(usageWithoutReset(0, [bonus(200, later, 'EXPIRED')]));
+    await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({ baseline: 0, strikes: 0, usedElsewhere: false });
+    pool.recordCredits('a', 10);
+    quota.mockResolvedValue(usageWithoutReset(50, [bonus(200, later, 'EXPIRED')]));
+    await pool.refreshQuota('a');
+    expect(auditOf(pool)).toMatchObject({ lastCheck: { gap: 40 }, strikes: 1 });
   });
 
   it('a failed quota query leaves the audit as it was', async () => {
