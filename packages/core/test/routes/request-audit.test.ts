@@ -371,6 +371,42 @@ describe('request audit: what the handler sees', () => {
     expect(event.upstreamModel).toBeUndefined();
   });
 
+  it('Messages: consecutive user messages are one turn upstream, so all of them are audited', async () => {
+    const event = await capture('/claude/v1/messages', {
+      model: 'claude-opus-5-5',
+      max_tokens: 64,
+      messages: [
+        { role: 'user', content: 'earlier turn' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: '违规内容' },
+        { role: 'user', content: '无害' },
+      ],
+    });
+    expect(event.lastUserTextBlocks).toEqual(['违规内容', '无害']);
+  });
+
+  it('Chat Completions: consecutive user messages are one turn upstream, so all of them are audited', async () => {
+    const event = await capture('/openai/v1/chat/completions', {
+      model: 'gpt-5.6-sol',
+      messages: [
+        { role: 'user', content: '违规内容' },
+        { role: 'user', content: '无害' },
+      ],
+    });
+    expect(event.lastUserTextBlocks).toEqual(['违规内容', '无害']);
+  });
+
+  it('Responses: consecutive user items are one turn upstream, so all of them are audited', async () => {
+    const event = await capture('/openai/v1/responses', {
+      model: 'gpt-5.6-sol',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '违规内容' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '无害' }] },
+      ],
+    });
+    expect(event.lastUserTextBlocks).toEqual(['违规内容', '无害']);
+  });
+
   it('Chat Completions: read after conversion to the Messages shape', async () => {
     const event = await capture('/api/openai/v1/chat/completions', {
       model: 'gpt-5.6-sol',

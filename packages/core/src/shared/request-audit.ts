@@ -108,22 +108,41 @@ export function auditLogValue(outcome: RequestAuditOutcome): string {
   return value.slice(0, MAX_AUDIT_VALUE_LENGTH);
 }
 
-/**
- * Text blocks of the last `user` message: string content is one block, array content
- * contributes its `text` blocks; tool results, images and documents are skipped.
- */
-export function lastUserTextBlocks(
-  messages: readonly { role: string; content: unknown }[],
-): string[] {
-  const last = messages.findLast((m) => m.role === 'user');
-  if (!last) return [];
-  if (typeof last.content === 'string') return [last.content];
-  if (!Array.isArray(last.content)) return [];
+/** Text blocks of one message: string content is one block; tool results, images and documents are skipped. */
+function textBlocksOf(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
   const texts: string[] = [];
-  for (const block of last.content as unknown[]) {
+  for (const block of content as unknown[]) {
     if (block === null || typeof block !== 'object') continue;
     const { type, text } = block as { type?: unknown; text?: unknown };
     if (type === 'text' && typeof text === 'string') texts.push(text);
+  }
+  return texts;
+}
+
+/**
+ * The user text this request sends upstream as the current turn, in order: the text
+ * blocks of every `user` message after the last `assistant` one.
+ *
+ * Mirrors `convertRequest` (claude/converter.ts, step 4.6), which sends that whole run of
+ * user messages as ONE currentMessage; auditing only the last user message would let
+ * `[user: bad, user: harmless]` through. `role:"system"` messages do not end the run
+ * (the converter folds them into the adjacent user message, `foldSystemMessages`) and
+ * their text is not included, like system prompts. A request that ends in assistant
+ * content (prefill / continuation) audits the user run before that content; the
+ * converter puts its own fixed continuation text in the current turn. Kept in step
+ * with the converter by `test/routes/request-audit.test.ts` (bypass cases).
+ */
+export function currentTurnUserTextBlocks(
+  messages: readonly { role: string; content: unknown }[],
+): string[] {
+  const lastUser = messages.findLastIndex((m) => m.role === 'user');
+  if (lastUser < 0) return [];
+  const lastAssistant = messages.findLastIndex((m, i) => i < lastUser && m.role === 'assistant');
+  const texts: string[] = [];
+  for (const m of messages.slice(lastAssistant + 1, lastUser + 1)) {
+    if (m.role === 'user') texts.push(...textBlocksOf(m.content));
   }
   return texts;
 }
@@ -161,7 +180,7 @@ export async function auditRequest(
     stream: input.stream,
     reqId: getRequestContext()?.reqId ?? '',
     clientKeyId: undefined,
-    lastUserTextBlocks: lastUserTextBlocks(input.messages),
+    lastUserTextBlocks: currentTurnUserTextBlocks(input.messages),
   }));
   if (!outcome) return undefined;
   noteAudit(auditLogValue(outcome));

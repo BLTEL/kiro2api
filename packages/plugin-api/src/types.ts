@@ -145,11 +145,19 @@ export interface RequestAuditEvent {
   /** Reserved for multi-key auth: id of the client API key. Always undefined on this host. */
   readonly clientKeyId?: string;
   /**
-   * Text blocks of the last `user` message, in order and unmodified; string
-   * content counts as one block. Tool results, images and documents are left
-   * out, so a tool-result turn without text gives an empty array. System
-   * prompts, earlier turns and tool definitions are never included. OpenAI
-   * requests are read after the host converted them to the Messages shape.
+   * The user text this request sends upstream as the current turn: the text
+   * blocks of every `user` message after the last `assistant` message, in
+   * order and unmodified (the host merges that run of user messages into one
+   * upstream turn, so a request cannot hide text in an earlier message of the
+   * run). String content counts as one block. Tool results, images and
+   * documents are left out, so a tool-result turn without text gives an empty
+   * array. System prompts, `role:"system"` messages, earlier turns and tool
+   * definitions are never included. A request ending in assistant content
+   * (prefill) gives the user messages before that content.
+   *
+   * OpenAI requests are read after the host converted them to the Messages
+   * shape. On the OpenAI endpoints a remote (http/https) image URL, which the
+   * host cannot forward, shows up here as the host's fixed placeholder text.
    */
   readonly lastUserTextBlocks: readonly string[];
 }

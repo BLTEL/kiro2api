@@ -123,7 +123,7 @@ interface RequestAuditEvent {
   readonly stream: boolean;
   readonly reqId: string;                    // 同响应头 x-request-id
   readonly clientKeyId?: string;             // 预留给多客户端 Key,当前 host 恒为 undefined
-  readonly lastUserTextBlocks: readonly string[];
+  readonly lastUserTextBlocks: readonly string[]; // 本轮发给上游的用户文字,见下
 }
 
 type RequestAuditDecision =
@@ -131,7 +131,9 @@ type RequestAuditDecision =
   | { action: 'reject'; status: number; message: string; label: string };
 ```
 
-`lastUserTextBlocks` 是最后一条 `user` 消息的 text 块,按原顺序、不做改写;字符串内容算一块。工具结果、图片、文档不在里面,所以只有工具结果的那一轮是空数组。system、历史轮次、工具定义都不给。OpenAI 请求给的是转成 Messages 形状之后的内容。`upstreamModel` 为 `undefined` 的请求审计之后会回 400,只有 web_search 分支不看模型、照常发上游,所以它也要审。
+`lastUserTextBlocks` 是本轮发给上游的用户文字:最后一条 `assistant` 之后所有 `user` 消息的 text 块,按原顺序、不做改写。host 会把这一串连续的 user 消息合成一轮发给上游,所以全部要审,只看最后一条会被 `[user:"违规内容", user:"无害"]` 这样的请求绕过。字符串内容算一块。工具结果、图片、文档不在里面,所以只有工具结果的那一轮是空数组。system、`role:"system"` 消息、历史轮次、工具定义都不给。请求以 assistant 内容结尾(prefill)时,给的是这段内容之前的那串 user 消息。OpenAI 请求给的是转成 Messages 形状之后的内容;OpenAI 端点上的远程图片(http/https 链接)网关转发不了,会以网关的固定占位文字出现在这里。字段名保留 1.1 的叫法。
+
+`upstreamModel` 为 `undefined` 的请求审计之后会回 400,只有 web_search 分支不看模型、照常发上游,所以它也要审。
 
 host 的执行规则:
 
