@@ -13,8 +13,10 @@
  *
  * What is pinned here: the URL and every header, the camelCase body, a rotated refresh token
  * replacing the one we sent, the shared profile ARN as the fallback, and the two failure
- * verdicts that differ (400 + invalid_grant disables the account for ever, 429 only cools it
- * down). The upstream body never reaches the thrown error's message.
+ * verdicts that differ (401 or 400 + invalid_grant disables the account for ever, 429 only cools
+ * it down). The refresh token itself never reaches a thrown error's message. The upstream body
+ * stays out of `KiroHttpError.message` (structured `upstreamBody` only) but is quoted in
+ * `RefreshTokenInvalidError`, as on the OIDC path — that message only reaches the admin API.
  */
 
 import type { AxiosInstance, AxiosResponse } from 'axios';
@@ -148,6 +150,27 @@ describe('refreshSocialToken response handling', () => {
     expect(out.refreshToken).toBe('social-refresh-token');
   });
 
+  it('marks the first success, and keeps that first time on later ones', async () => {
+    respondWith({ accessToken: 'fresh' });
+    const first = await refreshSocialToken(socialCredentials());
+    expect(first.socialRefreshVerifiedAt).toBeDefined();
+
+    const earlier = '2026-12-01T00:00:00.000Z';
+    const later = await refreshSocialToken(socialCredentials({ socialRefreshVerifiedAt: earlier }));
+    expect(later.socialRefreshVerifiedAt).toBe(earlier);
+  });
+
+  it('writes an expiry even when the response names none', async () => {
+    // A credential without `expiresAt` reads as expired, and `doRefresh` would discard it.
+    respondWith({ accessToken: 'fresh' });
+    const before = Date.now();
+    const out = await refreshSocialToken(socialCredentials());
+    const expiry = Date.parse(out.expiresAt ?? '');
+    // The 1-hour default: well past the 10-minute "expiring soon" window.
+    expect(expiry).toBeGreaterThanOrEqual(before + 3600_000);
+    expect(expiry).toBeLessThanOrEqual(Date.now() + 3600_000);
+  });
+
   it('falls back to the shared profile ARN, and prefers the one upstream gives', async () => {
     respondWith({ accessToken: 'fresh' });
     expect((await refreshSocialToken(socialCredentials())).profileArn).toBe(SOCIAL_PROFILE_ARN);
@@ -187,17 +210,37 @@ describe('refreshSocialToken failures', () => {
     );
   });
 
-  it('treats 401 as a dead refresh token too, which is what the service really answers', async () => {
-    // Measured: posting an invalid token to the real endpoint answers
+  it('treats 401 as a dead token only once the account has refreshed successfully', async () => {
+    // Measured: an invalid token posted to the real endpoint answers
     // `401 {"message":"Bad credentials"}`, not the 400 + invalid_grant the reference
-    // implementation describes. Without this branch a revoked social token would never be
-    // recognised as dead and the pool would cool the account down again and again.
+    // implementation describes. But with no capture of the wire, a 401 cannot tell "this token
+    // was revoked" from "our request was malformed and the token never got read". One success
+    // proves the wire works for the account; only after that does a 401 speak for the token.
+    // Owner's call, 2027-01-01 (PR #20 review).
     respondWith('{"message":"Bad credentials"}', 401);
-    const err = await refreshSocialToken(socialCredentials()).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(RefreshTokenInvalidError);
-    // Unlike AWS SSO OIDC, where a 401 is `invalid_client` and means the device registration
-    // is wrong — a social credential has none, so its 401 can only be about the token.
-    expect((err as Error).message).toMatch(/HTTP 401/);
+    const proven = await refreshSocialToken(
+      socialCredentials({ socialRefreshVerifiedAt: '2027-01-01T00:00:00.000Z' }),
+    ).catch((e: unknown) => e);
+    expect(proven).toBeInstanceOf(RefreshTokenInvalidError);
+    expect((proven as Error).message).toMatch(/HTTP 401/);
+  });
+
+  it('leaves a 401 before any success as a plain failure the pool only cools down', async () => {
+    // Accepted cost: a token already dead at import never refreshes, so it keeps cooling down
+    // and retrying instead of being disabled.
+    respondWith('{"message":"Bad credentials"}', 401);
+    const unproven = await refreshSocialToken(socialCredentials()).catch((e: unknown) => e);
+    expect(unproven).toBeInstanceOf(KiroHttpError);
+    expect(unproven).not.toBeInstanceOf(RefreshTokenInvalidError);
+    expect((unproven as KiroHttpError).status).toBe(401);
+  });
+
+  it('takes 400 + invalid_grant as dead with or without a prior success', async () => {
+    // That body names the refresh token as invalid, so no malformed request could produce it.
+    respondWith(INVALID_BODY, 400);
+    await expect(refreshSocialToken(socialCredentials())).rejects.toBeInstanceOf(
+      RefreshTokenInvalidError,
+    );
   });
 
   it('treats 429 as rate limiting, not as a dead token', async () => {

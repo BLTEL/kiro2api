@@ -249,11 +249,18 @@ GitHub / Google 登录的凭据由 **Kiro 自己的 auth service** 刷新,不是
 - body 只有 `{"refreshToken": "<token>"}`(camelCase):没有设备注册的 `clientId` / `clientSecret`,也没有 `grantType`。
 - 头只有 `content-type: application/json`、`accept: */*`、`accept-encoding: gzip`、`user-agent: Kiro-CLI`。**不发** `amz-sdk-*` / `x-amzn-kiro-attempt`(不是 AWS SDK 端点)、**不发** `Connection`。
 - 响应 camelCase:`accessToken` 必有;`refreshToken` **会轮换**,给了就必须替换;`profileArn` 给了就替换。
+- **`expiresIn` 是可选的,缺省也必须写 `expiresAt`**(默认 1 小时,`SOCIAL_DEFAULT_EXPIRES_IN_S`,**假设值、无抓包证据**)。留空会被 `isTokenExpired` 读成已过期,`doRefresh` 就把整个响应丢掉——**连同轮换过的 refresh token**——下次刷新送出的是已作废的旧 token,拿到 401,账号被永久停用。猜长了代价是一次 401 → `forceRefreshToken` 重试;猜短了必须仍高于 10 分钟的 `isTokenExpiringSoon` 窗口,否则每个请求都刷新。守卫 `test/pool/account-social.test.ts`「stays usable when the refresh response names no expiry」。
+- **API region 不回落到网关自己的 region**:社交账号没有 `apiRegion` 时用 profile ARN 的 region,再不行 us-east-1(`credentialEffectiveApiRegion`)。共享 profile 在 us-east-1,回落到网关 region 的话,部署在 eu-central-1 的网关会把对话发到 `runtime.eu-central-1.kiro.dev`。放在这个交汇点而不是刷新里,是因为「accessToken 未过期 + 自带 profileArn」的导入凭据刷新和 profile 发现都不跑。
+- **`provider: google / github` 只是提示,不是判据**:Identity Center 可以挂外部身份源(Google Workspace 也在内)。带设备注册(clientId + clientSecret)的凭据仍按 OIDC 处理,只有显式 `authMethod: social`、或 `provider` 是 google / github **且**没有设备注册时才算社交。误判成社交会剥掉设备注册、把 AWS 的 refresh token 送去 Kiro auth service,拿 401 后账号永久停用(`credentialKind`,`pool/import-credentials.ts`)。
 - `profileArn` 缺省落到社交账号共享的 `arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK`(`SOCIAL_PROFILE_ARN`)。**它不是占位符**,社交账号没有自己的 profile:别拿社交凭据调 `ListAvailableProfiles`(`socialProfile()`,`pool/profiles.ts`,无发现请求)。
-- **失效判定与 OIDC 有意不同**:`401` 和 `400 + "invalid_grant" + Invalid refresh token provided` **都**算 refresh token 永久失效 → `RefreshTokenInvalidError` → 号池永久停用(`#disableInvalidRefresh`)。
-  - 401 是**实测**:拿一个无效 token 直打该端点,返回 `401 {"message":"Bad credentials"}`,**不是**参考实现描述的 400 + `invalid_grant`。只认 400 的话,被吊销的社交 token 永远判不出失效,号池会反复冷却、一直打上游。
-  - 400 + `invalid_grant` 这一支来源是参考实现、**未实测到**(真实被吊销的 token 是不是这个形态要真账号才能验),所以两种形态都收。
-  - **别照搬到 OIDC**:AWS SSO OIDC 的 401 是 `invalid_client`,说的是设备注册的 clientId / clientSecret 不对,不是 refresh token 的问题。社交凭据根本没有设备注册,它的 401 只可能在说 token 本身;服务自己故障是 5xx,不走这条。
+- **失效判定与 OIDC 有意不同**,永久失效 → `RefreshTokenInvalidError` → 号池永久停用(`#disableInvalidRefresh`):
+  - `400 + "invalid_grant" + Invalid refresh token provided`:**无条件**算。这个响应体点名了 refresh token 无效,请求格式错误造不出它。来源是参考实现、**未实测到**。
+  - `401`:**只在这个账号刷新成功过一次之后**才算(`socialRefreshVerifiedAt`,随凭据落盘,重启不重置)。还没成功过的 401 当普通失败,号池只冷却。
+    - 401 本身是**实测**:拿一个无效 token 直打该端点,返回 `401 {"message":"Bad credentials"}`,**不是**参考实现描述的 400 + `invalid_grant`。
+    - 为什么要等首次成功:wire 没有抓包证据,一个 401 分不清「token 被吊销」和「我们的请求格式不对、上游没读到 token」。若格式错了而 401 一律停用,每个真实社交账号第一次刷新就会被停用。成功过一次 = 证明 wire 对这个账号是通的,之后的 401 才只可能在说 token 本身。负责人 2027-01-01 定(PR #20 review)。
+    - **已接受的代价**:导入时 token 就已经死了的账号永远刷新不成功,会一直冷却重试、打上游,不会被自动停用,要人工删。
+    - 将来拿到抓包、证实 wire 无误后,可以去掉这道门,改成 401 无条件算。
+  - **别照搬到 OIDC**:AWS SSO OIDC 的 401 是 `invalid_client`,说的是设备注册的 clientId / clientSecret 不对,不是 refresh token 的问题。社交凭据根本没有设备注册,它的 401 才可能算到 token 头上;服务自己故障是 5xx,不走这条。
   - **429 只冷却不停用**(token 还好,服务只是忙)。与「永久失效」误判代价相反,别统一。
 - 社交凭据**没有**设备注册:掉进 OIDC `CreateToken` 会因为缺 `clientId` 失败、把账号永久冷却(和 API Key 同一个坑)。所以 `refreshToken()` 开头显式拒收社交凭据,每个刷新调用点都走 `refreshCredential()` 分流。
 - 对话请求不因此多发任何头:社交凭据只换 Bearer。

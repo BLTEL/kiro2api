@@ -138,6 +138,49 @@ describe('parseImport', () => {
       expect(accounts[0].credentials.clientId).toBeUndefined();
       expect(accounts[0].credentials.clientSecret).toBeUndefined();
     });
+
+    it('keeps an IdC credential whose identity source is Google or GitHub as IdC', () => {
+      // Identity Center can sit on an external identity source, Google Workspace among them,
+      // so `provider` alone does not make a credential social. One that carries a device
+      // registration is refreshed by AWS SSO OIDC: taking it as social would strip the
+      // registration, send an AWS refresh token to the Kiro auth service, get a 401, and
+      // disable the account for good. Before PR #20 this shape was refused outright, so it
+      // must not now be silently mis-filed. Review finding on PR #20.
+      const { accounts, errors } = parseImport(
+        JSON.stringify([
+          {
+            refreshToken: 'r1',
+            clientId: 'c',
+            clientSecret: 's',
+            provider: 'Google',
+            startUrl: 'https://d-123.awsapps.com/start',
+          },
+          { refreshToken: 'r2', clientId: 'c', clientSecret: 's', provider: 'GitHub' },
+        ]),
+      );
+      expect(errors).toEqual([]);
+      expect(accounts.map((a) => a.source)).toEqual(['import', 'import']);
+      for (const a of accounts) {
+        expect(a.credentials.authMethod).toBeUndefined();
+        expect(a.credentials).toMatchObject({ clientId: 'c', clientSecret: 's' });
+      }
+      expect(accounts[0].startUrl).toBe('https://d-123.awsapps.com/start');
+    });
+
+    it('still takes an explicit authMethod: social over a registration it carries', () => {
+      // `authMethod` is the exporter saying so outright; only the `provider` inference yields
+      // to the presence of a registration.
+      const { accounts } = parseImport(
+        JSON.stringify({
+          refreshToken: 'r',
+          authMethod: 'social',
+          clientId: 'c',
+          clientSecret: 's',
+        }),
+      );
+      expect(accounts[0].source).toBe('social');
+      expect(accounts[0].credentials.clientId).toBeUndefined();
+    });
   });
 
   it('reads idc, builder-id and iam in any spelling as one kind', () => {

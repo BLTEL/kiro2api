@@ -25,7 +25,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('axios', () => ({ default: { create: vi.fn() } }));
 
 import axios from 'axios';
-import type { KiroCredentials } from '../../src/kiro/model/credentials.js';
+import {
+  credentialEffectiveApiRegion,
+  type KiroCredentials,
+} from '../../src/kiro/model/credentials.js';
 import type { UsageLimitsResponse } from '../../src/kiro/model/usage-limits.js';
 import {
   KiroHttpError,
@@ -41,6 +44,7 @@ import type { EgressRegistry } from '../../src/pool/egress-registry.js';
 import { parseImport } from '../../src/pool/import-credentials.js';
 import * as profiles from '../../src/pool/profiles.js';
 import { registerAdminRoutes } from '../../src/routes/admin.js';
+import { logger } from '../../src/shared/logger.js';
 
 const config = { region: 'us-east-1', apiKey: 'test', upstreamMaxSockets: 4 } as Config;
 const ADMIN_KEY = 'admin';
@@ -158,6 +162,131 @@ describe('SingleTokenManager with a social credential', () => {
     expect(oidcPosts()).toHaveLength(1);
     expect(socialPosts()).toEqual([]);
   });
+
+  it('stays usable when the refresh response names no expiry', async () => {
+    // `expiresIn` is optional in the response. Without a default the refreshed credential has
+    // no `expiresAt`, `isTokenExpired` answers true, and `doRefresh` throws the whole response
+    // away — including a rotated refresh token, so the next refresh sends the dead old one,
+    // gets a 401, and the account is disabled for good. Review finding on PR #20.
+    mockRefreshHttp({ expiresIn: undefined, refreshToken: 'rotated' });
+    const saved: KiroCredentials[] = [];
+    const manager = new SingleTokenManager(
+      config,
+      socialCredentials(),
+      { save: (c) => saved.push(c), reload: () => undefined },
+      () => undefined,
+    );
+
+    const ctx = await manager.acquireContext();
+    expect(ctx.token).toBe('fresh');
+    expect(manager.credentials().expiresAt).toBeDefined();
+    // The rotated token survives: it is what the next refresh must send.
+    expect(saved.at(-1)?.refreshToken).toBe('rotated');
+    expect(manager.credentials().refreshToken).toBe('rotated');
+  });
+
+  it('does not refresh again on every request after an expiry-less response', async () => {
+    // The default must sit outside the 10-minute "expiring soon" window, or each request would
+    // trigger a fresh refresh call.
+    mockRefreshHttp({ expiresIn: undefined });
+    const manager = new SingleTokenManager(config, socialCredentials(), noPersistence);
+    await manager.acquireContext();
+    await manager.acquireContext();
+    await manager.acquireContext();
+    expect(socialPosts()).toHaveLength(1);
+  });
+});
+
+describe('the API region of a social account', () => {
+  const euConfig = { ...config, region: 'eu-central-1' } as Config;
+
+  it('is us-east-1 even when the gateway runs in another region', async () => {
+    // Social logins have one shared profile, and it lives in us-east-1. Falling back to the
+    // gateway's own region would send conversation requests to `runtime.eu-central-1.kiro.dev`.
+    const manager = new SingleTokenManager(euConfig, socialCredentials(), {
+      save: () => undefined,
+      reload: () => undefined,
+    });
+    const ctx = await manager.acquireContext();
+    expect(credentialEffectiveApiRegion(ctx.credentials, euConfig)).toBe('us-east-1');
+  });
+
+  it('is us-east-1 for an imported credential that skips both refresh and discovery', async () => {
+    // A still-valid accessToken plus a carried profileArn means neither path runs, so the
+    // region cannot be patched in there: it must come from the credential kind itself.
+    const carried: KiroCredentials = {
+      ...socialCredentials(),
+      accessToken: 'still-valid',
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      profileArn: SOCIAL_PROFILE_ARN,
+    };
+    expect(credentialEffectiveApiRegion(carried, euConfig)).toBe('us-east-1');
+  });
+
+  it('follows the region of a profile the upstream named instead', () => {
+    const named: KiroCredentials = {
+      ...socialCredentials(),
+      profileArn: 'arn:aws:codewhisperer:eu-central-1:1:profile/X',
+    };
+    expect(credentialEffectiveApiRegion(named, config)).toBe('eu-central-1');
+  });
+
+  it('leaves the region of other credential kinds exactly as before', () => {
+    // Unchanged for OIDC and API key: their own apiRegion, else the gateway's region.
+    expect(credentialEffectiveApiRegion({ refreshToken: 'r', clientId: 'c' }, euConfig)).toBe(
+      'eu-central-1',
+    );
+    expect(credentialEffectiveApiRegion({ authMethod: 'api-key', kiroApiKey: 'k' }, euConfig)).toBe(
+      'eu-central-1',
+    );
+    expect(
+      credentialEffectiveApiRegion(
+        { refreshToken: 'r', clientId: 'c', apiRegion: 'ap-east-1' },
+        euConfig,
+      ),
+    ).toBe('ap-east-1');
+  });
+});
+
+describe('a social refresh token never reaches the logs', () => {
+  const LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const;
+
+  /** Every argument any log call received, serialised. Raw args, so pino's redact cannot hide a leak. */
+  function captureLogs(): () => string {
+    const calls: unknown[][] = [];
+    for (const level of LEVELS) {
+      vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => {
+        calls.push(args);
+      }) as never);
+    }
+    return () => JSON.stringify(calls);
+  }
+
+  async function refreshWith(status: number, data: unknown): Promise<void> {
+    const post = vi.fn(async (url: string) => {
+      posted.push(url);
+      return { status, statusText: '', headers: {}, config: {} as never, data };
+    });
+    vi.mocked(axios.create).mockReturnValue({ post } as unknown as AxiosInstance);
+    const manager = new SingleTokenManager(config, socialCredentials(), {
+      save: () => undefined,
+      reload: () => undefined,
+    });
+    await manager.acquireContext().catch(() => undefined);
+  }
+
+  it('on success, on a dead token, when rate limited and on a server error', async () => {
+    const logs = captureLogs();
+    await refreshWith(200, { accessToken: 'fresh', expiresIn: 3600 });
+    await refreshWith(401, { message: 'Bad credentials' });
+    await refreshWith(429, { message: 'Too many requests' });
+    await refreshWith(503, { message: 'unavailable' });
+
+    const all = logs();
+    // Something was logged, or the assertion below would pass vacuously.
+    expect(all).toContain('social-refresh');
+    expect(all).not.toContain(SOCIAL_TOKEN);
+  });
 });
 
 describe('the profile of a social account', () => {
@@ -165,18 +294,27 @@ describe('the profile of a social account', () => {
     vi.spyOn(SingleTokenManager.prototype, 'getUsageLimits').mockResolvedValue(usage());
     vi.spyOn(SingleTokenManager.prototype, 'listAvailableModels').mockResolvedValue([]);
 
+    // A still-valid access token and no profileArn: no refresh runs (so it cannot fill the
+    // ARN in), and the profile resolver is what decides. That is the path under test — with a
+    // stale token the refresh fills the ARN first and the resolver is never reached.
     const pool = new AccountPool(config, store);
     const { id } = await pool.addAccount({
       name: 'gh',
       source: 'social',
-      credentials: socialCredentials(),
+      credentials: {
+        ...socialCredentials(),
+        accessToken: 'still-valid',
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      },
     });
 
     const ctx = await pool.acquireContext({ accountId: id } as never);
     expect(ctx.credentials.profileArn).toBe(SOCIAL_PROFILE_ARN);
+    // No refresh happened, so the ARN did come from the resolver.
+    expect(socialPosts()).toEqual([]);
     // The point of the fixed ARN: a social account has no profile to list, so nothing may go
     // to ListAvailableProfiles (it lives on the CodeWhisperer / q hosts).
-    expect(posted.filter((u) => /codewhisperer\.|q\./.test(u))).toEqual([]);
+    expect(posted.filter((u) => /codewhisperer\.|\/\/q\./.test(u))).toEqual([]);
   });
 
   it('names the account that the upstream shares across social logins', () => {
@@ -228,6 +366,76 @@ describe('a social account whose refresh fails', () => {
     const after = pool.list().find((a) => a.id === id);
     expect(after?.enabled).toBe(true);
     expect(after?.disabledReason).toBeUndefined();
+  });
+});
+
+describe('a 401 from the auth service, end to end through the real refresh', () => {
+  /** Answer the next refreshes in order: each entry is one response. */
+  function respondInTurn(...replies: Array<{ status: number; data: unknown }>): void {
+    const post = vi.fn(async (url: string) => {
+      posted.push(url);
+      const r = replies.shift() ?? { status: 500, data: 'no reply queued' };
+      return { status: r.status, statusText: '', headers: {}, config: {} as never, data: r.data };
+    });
+    vi.mocked(axios.create).mockReturnValue({ post } as unknown as AxiosInstance);
+  }
+
+  const OK = { status: 200, data: { accessToken: 'fresh', expiresIn: 3600 } };
+  const BAD = { status: 401, data: { message: 'Bad credentials' } };
+
+  it('disables an account whose refresh once worked: the wire is proven, so the token died', async () => {
+    vi.spyOn(SingleTokenManager.prototype, 'getUsageLimits').mockResolvedValue(usage());
+    vi.spyOn(SingleTokenManager.prototype, 'listAvailableModels').mockResolvedValue([]);
+    respondInTurn(OK, BAD);
+    const pool = new AccountPool(config, store);
+    // First refresh succeeds while the account is added and verified.
+    const { id } = await pool.addAccount({
+      name: 'gh',
+      source: 'social',
+      credentials: socialCredentials(),
+    });
+    // The proof is persisted with the credential, so it survives a restart.
+    const stored = JSON.parse(fs.readFileSync(path.join(dir, 'accounts.json'), 'utf8')) as {
+      accounts: Array<{ id: string; credentials: KiroCredentials }>;
+    };
+    expect(stored.accounts.find((a) => a.id === id)?.credentials.socialRefreshVerifiedAt).toEqual(
+      expect.any(String),
+    );
+
+    // Then the token expires, and the refresh that routing triggers is refused with a 401.
+    // (Routing is where the pool turns a dead refresh token into a disable; moving the clock
+    // past the expiry is what makes `acquireContext` refresh at all.)
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 2 * 3600_000);
+    await pool.acquireContext({}).catch(() => undefined);
+    const after = pool.list().find((a) => a.id === id);
+    expect(after?.enabled).toBe(false);
+    expect(after?.disabledReason).toMatch(/refresh token rejected/);
+  });
+
+  it('only cools down an account that never refreshed: the 401 may be our own wire', async () => {
+    vi.spyOn(SingleTokenManager.prototype, 'getUsageLimits').mockResolvedValue(usage());
+    vi.spyOn(SingleTokenManager.prototype, 'listAvailableModels').mockResolvedValue([]);
+    respondInTurn(BAD, BAD, BAD);
+    const pool = new AccountPool(config, store);
+    const { id } = await pool.addAccount({
+      name: 'gh',
+      source: 'social',
+      credentials: socialCredentials(),
+    });
+    await pool.acquireContext({}).catch(() => undefined);
+
+    const after = pool.list().find((a) => a.id === id);
+    // Kept in the pool, unverified: no disable on a 401 that could be a malformed request.
+    expect(after?.enabled).toBe(true);
+    expect(after?.disabledReason).toBeUndefined();
+    // And the proof was never written, since nothing ever succeeded.
+    const stored = JSON.parse(fs.readFileSync(path.join(dir, 'accounts.json'), 'utf8')) as {
+      accounts: Array<{ id: string; credentials: KiroCredentials }>;
+    };
+    expect(
+      stored.accounts.find((a) => a.id === id)?.credentials.socialRefreshVerifiedAt,
+    ).toBeUndefined();
   });
 });
 

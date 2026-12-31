@@ -163,7 +163,14 @@ const AWS_OIDC_HOST = /^oidc\.[a-z]{2}(?:-gov)?-[a-z]+-\d\.amazonaws\.com$/;
 
 function credentialKind(f: Flat): CredentialKind {
   const method = canonical(f.authMethod);
-  if (method === 'social' || SOCIAL_PROVIDERS.has(canonical(f.provider))) return 'social';
+  // An explicit `authMethod: social` is the exporter saying so outright.
+  if (method === 'social') return 'social';
+  // `provider` alone is only a hint: Identity Center may sit on an external identity source,
+  // Google Workspace among them. A credential carrying a device registration is refreshed by
+  // AWS SSO OIDC, so it stays OIDC — filing it as social would strip the registration, send an
+  // AWS refresh token to the Kiro auth service, and disable the account on the 401.
+  const registered = Boolean(str(f.clientId) && str(f.clientSecret));
+  if (!registered && SOCIAL_PROVIDERS.has(canonical(f.provider))) return 'social';
   // `provider` does not count here: Identity Center may sit on Okta / Entra as identity source.
   if (EXTERNAL_IDP_METHODS.has(method)) return 'external-idp';
   const endpoint = str(f.tokenEndpoint);

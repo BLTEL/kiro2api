@@ -87,7 +87,12 @@ export function validateRefreshToken(
 // RefreshTokenInvalidError / KiroHttpError
 // ---------------------------------------------------------------------------
 
-/** refreshToken 被上游永久作废（400 + invalid_grant） */
+/**
+ * refreshToken 被上游永久作废，只有重新登录能恢复。
+ *
+ * OIDC：400 + `invalid_grant`。社交登录：400 + `invalid_grant`，或账号刷新成功过一次之后的 401
+ * （见 `refreshSocialToken`）。号池收到它就停用账号（`#disableInvalidRefresh`），不再冷却重试。
+ */
 export class RefreshTokenInvalidError extends Error {
   constructor(message: string) {
     super(message);
@@ -292,6 +297,18 @@ export const SOCIAL_PROFILE_ARN =
   'arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK';
 
 /**
+ * Lifetime assumed for a refreshed social access token when the response gives no `expiresIn`.
+ *
+ * **An assumption, not a measured value** — no capture shows the real lifetime. Picked so that
+ * being wrong is cheap in both directions:
+ *   - Too long: a request made after the real expiry gets a 401 bearer-invalid, which
+ *     `RetryExecutor` answers with `forceRefreshToken` and one retry. One extra round trip.
+ *   - Too short: must stay well above the 10-minute `isTokenExpiringSoon` window, or every
+ *     request would trigger a refresh. One hour clears it.
+ */
+const SOCIAL_DEFAULT_EXPIRES_IN_S = 3600;
+
+/**
  * 刷新社交登录（GitHub / Google）凭据的 token。
  *
  * 和 OIDC 刷新是**两个服务**，共同点只有「POST 一个 camelCase 的 JSON」：
@@ -299,8 +316,13 @@ export const SOCIAL_PROFILE_ARN =
  *   - 固定 `prod.us-east-1.auth.desktop.kiro.dev`，不按 region 拼 host。
  *   - 不发 `amz-sdk-*` 重试头：这不是 AWS SDK 的端点，补一个没抓到过的头等于凭空改画像。
  *
- * 失效判定和 OIDC 同口径（400 + `invalid_grant` + `Invalid refresh token provided`
- * → `RefreshTokenInvalidError` → 号池停用该账号）；429 只当限速，交给上层冷却。
+ * 失效判定**与 OIDC 有意不同**：400 + `invalid_grant`（参考实现、未实测）无条件算 refresh token
+ * 永久失效；401（实测）只在这个账号刷新成功过一次之后才算（`socialRefreshVerifiedAt`）。都走
+ * `RefreshTokenInvalidError` → 号池停用该账号；429 只当限速，交给上层冷却。理由见函数体注释与
+ * PITFALLS。
+ *
+ * `expiresIn` 缺省时按 `SOCIAL_DEFAULT_EXPIRES_IN_S` 写 `expiresAt`，**从不**留空：留空会被读成
+ * 已过期，`doRefresh` 就把整个响应连同轮换过的 refresh token 一起丢掉。
  *
  * **wire 来源：参考实现，未抓包验证**。上游认不认只能拿真实社交账号验证，见 PITFALLS
  * 「社交登录凭据的刷新 wire」。守卫 `test/kiro/social-refresh.test.ts`。
@@ -336,16 +358,20 @@ export async function refreshSocialToken(
     const bodyText =
       typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? '');
 
-    // refresh token 被拒 → 永久失败，只有重新登录能恢复。**两种形态都算**：
-    //   - 401（实测：本机拿一个无效 token 直打该端点，返回 `{"message":"Bad credentials"}`）。
-    //     这里和 OIDC 路径**有意不同**：AWS SSO OIDC 的 401 是 `invalid_client`，说的是设备注册
-    //     的 clientId / clientSecret 不对，不是 refresh token 的问题，所以那边不当永久失败。
-    //     社交凭据根本没有设备注册，401 只可能在说 refresh token 本身，当永久失败才对；
-    //     服务自己出故障是 5xx，不会走到这里。
-    //   - 400 + invalid_grant（来源：参考实现，**未实测到**；真实被吊销的 token 是不是这个形态
-    //     只有拿真社交账号才能验证，所以两种形态都收）。
+    // refresh token 被拒 → 永久失败，只有重新登录能恢复。两种形态：
+    //   - 400 + invalid_grant（来源：参考实现，未实测到）。这个响应体点名了 refresh token 无效，
+    //     不会是请求格式错误造成的，所以无条件收。
+    //   - 401（实测：拿一个无效 token 直打该端点，返回 `{"message":"Bad credentials"}`）。
+    //     **只在这个账号刷新成功过一次之后**才算永久失效（`socialRefreshVerifiedAt`）。
+    //     原因：wire 没有抓包证据，一个 401 分不清是 token 被吊销了，还是我们的请求格式不对、
+    //     上游根本没读到 token。成功过一次 = 证明 wire 对这个账号是通的，之后的 401 才只可能在说
+    //     token 本身。还没成功过的 401 当普通失败，交给号池冷却重试。负责人 2027-01-01 定。
+    //     代价（负责人已接受）：导入时就已经死掉的 token 永远刷新不成功，会一直冷却重试。
+    //     和 OIDC 路径**有意不同**：AWS SSO OIDC 的 401 是 `invalid_client`，说的是设备注册不对；
+    //     社交凭据没有设备注册，所以这里的 401 才可能算到 token 头上。
+    const verified = credentials.socialRefreshVerifiedAt !== undefined;
     if (
-      status === 401 ||
+      (status === 401 && verified) ||
       (status === 400 &&
         bodyText.includes('"invalid_grant"') &&
         bodyText.includes('Invalid refresh token provided'))
@@ -357,13 +383,15 @@ export async function refreshSocialToken(
     }
 
     const errorMsg =
-      status === 403
-        ? 'Insufficient permissions to refresh token'
-        : status === 429
-          ? 'Rate limited'
-          : status >= 500 && status < 600
-            ? 'Server error, Kiro auth service temporarily unavailable'
-            : 'Token refresh failed';
+      status === 401
+        ? 'Credentials rejected by the auth service (not yet proven permanent: no successful refresh yet)'
+        : status === 403
+          ? 'Insufficient permissions to refresh token'
+          : status === 429
+            ? 'Rate limited'
+            : status >= 500 && status < 600
+              ? 'Server error, Kiro auth service temporarily unavailable'
+              : 'Token refresh failed';
     const retryAfter = extractRetryAfter(response.headers);
     log.error({
       msg: 'upstream http error',
@@ -386,10 +414,14 @@ export async function refreshSocialToken(
   newCredentials.accessToken = data.accessToken;
   // Rotates: a response that carries a new one invalidates the one we sent.
   if (data.refreshToken) newCredentials.refreshToken = data.refreshToken;
-  if (data.expiresIn != null) {
-    newCredentials.expiresAt = new Date(Date.now() + data.expiresIn * 1000).toISOString();
-  }
+  // Always written, never left as it was: `expiresIn` is optional, and a credential without a
+  // fresh `expiresAt` reads as expired, which makes `doRefresh` throw the whole response away —
+  // a rotated refresh token with it, so the next refresh would send the dead one.
+  const expiresIn = data.expiresIn ?? SOCIAL_DEFAULT_EXPIRES_IN_S;
+  newCredentials.expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
   newCredentials.profileArn = data.profileArn ?? credentials.profileArn ?? SOCIAL_PROFILE_ARN;
+  // Proof the wire works for this account: from now on a 401 means the token itself.
+  newCredentials.socialRefreshVerifiedAt ??= new Date().toISOString();
 
   return newCredentials;
 }

@@ -41,6 +41,16 @@ export interface KiroCredentials {
   region?: string;
   authRegion?: string;
   apiRegion?: string;
+  /**
+   * 社交登录凭据第一次刷新成功的时间（ISO）。只有社交凭据会写。
+   *
+   * 用途只有一个：决定刷新收到 401 时算不算「refresh token 永久失效」。社交刷新的 wire 没有抓包
+   * 证据，一个 401 分不清是 token 被吊销了，还是我们的请求格式不对、上游根本没读到 token。
+   * 刷新成功过一次 = 证明这套 wire 对这个账号是通的，之后的 401 才只可能在说 token 本身。
+   * 写进凭据而不是内存，是为了重启后不重置——否则被吊销的 token 每次重启后又会反复冷却。
+   * 负责人 2027-01-01 定（PR #20 review）。
+   */
+  socialRefreshVerifiedAt?: string;
 }
 
 /**
@@ -70,9 +80,24 @@ export function apiKeyOf(cred: KiroCredentials): string | undefined {
  * against Kiro's own auth service instead (`refreshSocialToken` in `token-manager.ts`).
  */
 export function socialRefreshTokenOf(cred: KiroCredentials): string | undefined {
-  if (cred.authMethod !== 'social') return undefined;
+  if (!isSocialCredential(cred)) return undefined;
   const token = cred.refreshToken;
   return token && token.length > 0 ? token : undefined;
+}
+
+/**
+ * Whether the credential is a social (GitHub / Google) sign-in, token or not. The kind alone, for
+ * decisions that do not need the refresh token (the API region below); a refresh asks
+ * `socialRefreshTokenOf`, which also proves there is a token to send.
+ */
+export function isSocialCredential(cred: KiroCredentials): boolean {
+  return cred.authMethod === 'social';
+}
+
+/** The region of a CodeWhisperer profile ARN (`arn:aws:codewhisperer:<region>:…`), if it has one. */
+function profileArnRegion(arn: string | undefined): string | undefined {
+  const region = arn?.split(':')[3];
+  return region && region.length > 0 ? region : undefined;
 }
 
 /**
@@ -86,7 +111,15 @@ export function credentialEffectiveAuthRegion(cred: KiroCredentials, config: Con
 /**
  * 获取有效的 API Region（用于 API 请求）
  * 优先级：凭据.apiRegion > config.apiRegion > config.region
+ *
+ * 社交登录凭据例外：没有 `apiRegion` 时**不**回落到网关自己的 region，而是用它 profile ARN 的
+ * region，再不行就 us-east-1。社交账号共享的那个 profile 在 us-east-1；回落到网关 region 的话，
+ * 部署在 eu-central-1 的网关会把对话发到 `runtime.eu-central-1.kiro.dev`。这里是所有调用路径的
+ * 交汇点，所以连「accessToken 没过期 + 自带 profileArn、刷新和 profile 发现都不跑」的凭据也覆盖到。
  */
 export function credentialEffectiveApiRegion(cred: KiroCredentials, config: Config): string {
-  return cred.apiRegion ?? effectiveApiRegion(config);
+  // `!= null`, the exact test `??` made before: other kinds must resolve as they always did.
+  if (cred.apiRegion != null) return cred.apiRegion;
+  if (isSocialCredential(cred)) return profileArnRegion(cred.profileArn) ?? 'us-east-1';
+  return effectiveApiRegion(config);
 }
