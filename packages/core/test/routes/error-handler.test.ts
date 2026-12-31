@@ -159,6 +159,12 @@ async function buildApp(): Promise<FastifyInstance> {
       throw new KiroHttpError(500, SENSITIVE, SENSITIVE);
     },
   });
+  // 插件挂在根实例上的 hook 在读请求体之前就抛错:此时 HTTP 报文还没收完(complete=false),
+  // 但客户端一直连着,这是真实故障。
+  app.addHook('onRequest', async (request) => {
+    if (request.url === '/plugin/hook-fails-before-body') throw new Error(SENSITIVE);
+  });
+  app.post('/plugin/hook-fails-before-body', async () => ({ ok: true }));
   await app.ready();
   return app;
 }
@@ -435,6 +441,39 @@ describe('global error handler: the client disconnects', () => {
       const errors = levels('error');
       expect(errors).toHaveLength(1);
       expect(errors[0].obj.err).toBeInstanceOf(KiroHttpError);
+    });
+  }
+});
+
+describe('global error handler: a hook fails before the body is read, client still connected', () => {
+  let app: FastifyInstance | undefined;
+
+  beforeEach(() => recordLogs());
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await app?.close();
+    app = undefined;
+  });
+
+  for (const [name, size] of [
+    ['10-byte body', 10],
+    ['2 MB body', 2 * MB],
+  ] as const) {
+    it(`${name}: 500 api_error, logged as error`, async () => {
+      app = await buildApp();
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const { port } = app.server.address() as net.AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${port}/plugin/hook-fails-before-body`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ p: 'a'.repeat(Math.max(0, size - 8)) }),
+      });
+      const payload = await res.text();
+      expect(res.status).toBe(500);
+      expectNoLeak(payload);
+      expect(JSON.parse(payload)).toEqual({ error: { type: 'api_error', message: INTERNAL } });
+      expect(levels('warn')).toHaveLength(0);
+      expect(levels('error')).toHaveLength(1);
     });
   }
 });

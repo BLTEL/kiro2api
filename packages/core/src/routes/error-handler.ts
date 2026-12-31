@@ -13,13 +13,16 @@
  *   其余一律 500 `api_error`。别的异常带的 `.status` / `.statusCode` 不可信:`KiroHttpError`、
  *   axios 错误带的是**上游**的状态码,照它分会把上游 401/403 回成 400、还只记 warn。
  *   例外:客户端在请求体传完之前断开时,Fastify 交来的是请求流的 `ECONNRESET`(它补了
- *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,判据是 HTTP 报文没收完
- *   (`request.raw.complete === false`),按 400 处理、记 warn;响应也已经送不到了。不能用
- *   `readableAborted`:没有请求体的请求(GET、`content-length: 0`)从不消费请求流,客户端
- *   断开后它也是 true,handler 随后抛的真实故障就被错记成 400 + warn。报文收完后再断开,
- *   `complete` 仍是 true,照常按故障处理。比较的是 `=== false` 而非取反:Node 的
- *   IncomingMessage 一开始就是 false,而 `app.inject()` 的请求对象没有这个字段(undefined),
- *   那里也不存在断连。
+ *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,按 400 处理、记 warn;响应也已经
+ *   送不到了。判据要两条同时成立:
+ *   - HTTP 报文没收完(`request.raw.complete === false`)。不能用 `readableAborted`:没有
+ *     请求体的请求(GET、`content-length: 0`)从不消费请求流,客户端断开后它也是 true,
+ *     handler 随后抛的真实故障就被错记成 400 + warn;报文收完后再断开,`complete` 仍是 true。
+ *   - 连接确实断了(`request.raw.destroyed === true`,客户端断开后 Node 会销毁 req)。只看
+ *     `complete` 不够:插件挂在根实例上的 onRequest / preParsing hook 在读请求体之前抛错时,
+ *     报文同样没收完,但客户端还连着,那是真实故障。
+ *   都用 `===` 比较:`app.inject()` 造的请求对象没有 `complete` 字段(undefined),那里也
+ *   不存在断连。
  *   文案全是固定的中性句子,绝不拼 `err.message`。
  * - 回 500:落到这里的是网关没分类的异常,算网关自己的故障。上游状态码怎么映射(401/403、
  *   5xx 压成 502 等,见 AGENTS.md「错误流转」)由调用点负责:`claude/error-mapper.ts`、
@@ -72,7 +75,7 @@ function classify(error: FastifyError, request: FastifyRequest): ErrorOutcome {
       return { status: 400, type: 'invalid_request_error', message };
     }
   }
-  if (request.raw.complete === false) {
+  if (request.raw.complete === false && request.raw.destroyed === true) {
     return { status: 400, type: 'invalid_request_error', message: 'Invalid request.' };
   }
   return { status: 500, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
