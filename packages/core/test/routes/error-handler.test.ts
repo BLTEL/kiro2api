@@ -4,10 +4,10 @@
  * 路由里没被接住的异常、请求体解析失败、请求体超限都落到这里。钉死的是:
  *   - 按路由前缀出协议错误体:`/openai/v1`、`/api/openai/v1` 出 OpenAI 体,其它出 Claude 体;
  *   - Fastify 自己的错误:413 → `request_too_large`,其它 4xx → 400 `invalid_request_error`;
- *     其余(含带上游 `.status` 的内部异常)→ 502;
+ *     其余(含带上游 `.status` 的内部异常)→ 500;
  *   - 响应体里绝不出现 `err.message`(leak detection),也不是 Fastify 默认的
  *     `{statusCode, code, error, message}`;
- *   - 客户端造成的 4xx 记 warn 不记 error;真实故障(502)仍记 error(反向守卫)。
+ *   - 客户端造成的 4xx 记 warn 不记 error;真实故障(500)仍记 error(反向守卫)。
  *
  * 装配镜像 index.ts:先 setErrorHandler 再注册各前缀作用域(路由在定义时记下当时的处理器)。
  * 「路由里抛错」用真实路由:mock 掉 `convertRequest`,三个模型 handler 都会把非
@@ -196,13 +196,13 @@ describe('global error handler', () => {
     app = undefined;
   });
 
-  describe('a plain Error thrown inside a route → 502, no message on the wire', () => {
+  describe('a plain Error thrown inside a route → 500, no message on the wire', () => {
     for (const { url, body } of CLAUDE_ROUTES) {
       it(`${url}: Claude error body`, async () => {
         app = await buildApp();
         state.throwInConvert = true;
         const res = await post(app, url, body);
-        expect(res.statusCode).toBe(502);
+        expect(res.statusCode).toBe(500);
         expectNoLeak(res.payload);
         expect(res.json()).toEqual({ error: { type: 'api_error', message: INTERNAL } });
         // 反向守卫:真实故障仍记 error,原始异常留在日志里供排障。
@@ -217,7 +217,7 @@ describe('global error handler', () => {
         app = await buildApp();
         state.throwInConvert = true;
         const res = await post(app, url, body);
-        expect(res.statusCode).toBe(502);
+        expect(res.statusCode).toBe(500);
         expectNoLeak(res.payload);
         expect(res.json()).toEqual({
           error: { message: INTERNAL, type: 'api_error', param: null, code: null },
@@ -229,7 +229,7 @@ describe('global error handler', () => {
     it('other paths: Claude error body', async () => {
       app = await buildApp();
       const res = await app.inject({ method: 'GET', url: '/plugin/boom' });
-      expect(res.statusCode).toBe(502);
+      expect(res.statusCode).toBe(500);
       expectNoLeak(res.payload);
       expect(res.json()).toEqual({ error: { type: 'api_error', message: INTERNAL } });
       expect(levels('error')).toHaveLength(1);
@@ -347,12 +347,12 @@ describe('global error handler: an internal error that carries an HTTP status', 
 
   for (const c of CASES) {
     for (const r of ROUTES) {
-      it(`${c.name} on ${r.url}: 502 api_error, neutral body, logged as error`, async () => {
+      it(`${c.name} on ${r.url}: 500 api_error, neutral body, logged as error`, async () => {
         state.error = c.make();
         app = await buildApp();
         const res = await post(app, r.url, r.body);
         expect(res.statusCode).not.toBe(400);
-        expect(res.statusCode).toBe(502);
+        expect(res.statusCode).toBe(500);
         expectNoLeak(res.payload);
         expect(res.json()).toEqual(
           r.openai

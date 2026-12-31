@@ -10,7 +10,7 @@
  *   `/api/claude/v1`、`/kiro`、`/admin`、插件路由)出 Claude 体。
  * - 状态:只有 Fastify 自己的错误(`code` 以 `FST_ERR_` 开头)按它的 statusCode 分:
  *   413 → `request_too_large`,其它 4xx(请求体解析失败等)→ 400 `invalid_request_error`。
- *   其余一律 502 `api_error`。别的异常带的 `.status` / `.statusCode` 不可信:`KiroHttpError`、
+ *   其余一律 500 `api_error`。别的异常带的 `.status` / `.statusCode` 不可信:`KiroHttpError`、
  *   axios 错误带的是**上游**的状态码,照它分会把上游 401/403 回成 400、还只记 warn。
  *   例外:客户端在请求体传完之前断开时,Fastify 交来的是请求流的 `ECONNRESET`(它补了
  *   statusCode 400,没有 FST_ERR_ 码)。这是客户端造成的,判据是 HTTP 报文没收完
@@ -21,12 +21,11 @@
  *   IncomingMessage 一开始就是 false,而 `app.inject()` 的请求对象没有这个字段(undefined),
  *   那里也不存在断连。
  *   文案全是固定的中性句子,绝不拼 `err.message`。
- * - 选 502 不选 500:落到这里的异常可能来自上游调用,也可能是网关自己的 bug,这里分不清。
- *   AGENTS.md「错误流转」把上游 500/501/502/505+ 与 401/403 一律压成 502;模型路由对非
- *   ProviderError 的兜底(`claude/error-mapper.ts` `classifyProviderError` 末尾)也回 502 + 同一句
- *   文案。全局兜底与它们取同一个答案,客户端看到的「没分类的失败」只有一种。
+ * - 回 500:落到这里的是网关没分类的异常,算网关自己的故障。上游状态码怎么映射(401/403、
+ *   5xx 压成 502 等,见 AGENTS.md「错误流转」)由调用点负责:`claude/error-mapper.ts`、
+ *   `routes/kiro.ts` `translateUsageError`。这里不重做那套映射,只保证不把它们当成客户端错误。
  * - 日志:客户端造成的 4xx 记 warn,不记 error(日志守卫「网关自己造成的结果不记 error」同理:
- *   不是服务端故障就不该触发告警);502 是真实故障,记 error 并带上原始异常。
+ *   不是服务端故障就不该触发告警);500 是真实故障,记 error 并带上原始异常。
  */
 
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
@@ -76,7 +75,7 @@ function classify(error: FastifyError, request: FastifyRequest): ErrorOutcome {
   if (request.raw.complete === false) {
     return { status: 400, type: 'invalid_request_error', message: 'Invalid request.' };
   }
-  return { status: 502, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
+  return { status: 500, type: 'api_error', message: INTERNAL_ERROR_MESSAGE };
 }
 
 export function gatewayErrorHandler(
@@ -87,7 +86,7 @@ export function gatewayErrorHandler(
   const outcome = classify(error, request);
   const log = getLogger();
   const detail = error instanceof Error ? error.message : String(error);
-  if (outcome.status >= 500) {
+  if (outcome.status === 500) {
     log.error({ msg: 'unhandled route error', err: error });
     // 请求日志(/admin)的内部原因列,只给管理员看,不上 wire。
     noteRequestErrorDetail(detail);
