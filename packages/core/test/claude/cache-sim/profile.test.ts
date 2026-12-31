@@ -427,6 +427,88 @@ describe('验收 5:不合法的断点组合 → 不模拟,不抛错', () => {
   });
 });
 
+describe('tool_result 内层 block 上的 cache_control 是断点(计入上限,落在所在 tool_result 的位置)', () => {
+  const resultBlock = (inner: Json, own?: Json): Json => {
+    const block: Json = { type: 'tool_result', tool_use_id: 't1', content: [inner] };
+    if (own) block.cache_control = own;
+    return block;
+  };
+  /** 内层带标记的 tool_result 在第 2 条消息,不是最后一条。 */
+  const messages = (result: Json, tail: Json[] = []): Json[] => [
+    { role: 'user', content: LONG },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+    { role: 'user', content: [result] },
+    ...tail,
+  ];
+  const later = [
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'next' },
+  ];
+  const sys = (n: number, ttl?: '5m' | '1h') => ({
+    system: Array.from({ length: n }, (_, i) => text(`${LONG} ${i}`, marker(ttl))),
+  });
+  const plan = (msgs: Json[], extra: Json = {}) =>
+    buildCacheSimProfile({ model: MODEL, max_tokens: 64, messages: msgs, ...extra });
+
+  it('内层标记落在所在 tool_result 的位置', () => {
+    const result = plan(messages(resultBlock(text('file body', marker('1h'))), later));
+    expect(result.kind).toBe('simulate');
+    const profile = (result as { profile: CacheSimProfile }).profile;
+    expect(profile.breakpoints).toEqual([{ position: lastBlockOf(profile, 2), ttl: '1h' }]);
+  });
+
+  it.each<[string, Json[], Json, string]>([
+    [
+      '4 个 system 标记 + 1 个内层标记',
+      messages(resultBlock(text('x', marker())), later),
+      sys(4),
+      'too_many_breakpoints',
+    ],
+    [
+      '内层 ttl 不认识',
+      messages(resultBlock(text('x', { type: 'ephemeral', ttl: '2h' })), later),
+      {},
+      'invalid_cache_control',
+    ],
+    [
+      '内层空 text 块带标记',
+      messages(resultBlock(text('', marker())), later),
+      {},
+      'uncacheable_block',
+    ],
+    [
+      '内层 5m 在外层 1h 前',
+      messages(resultBlock(text('x', marker('5m')), marker('1h')), later),
+      {},
+      'ttl_order',
+    ],
+    [
+      '3 个 system 标记 + 最后一块的内层标记 + 顶层标记(顶层不与内层合并)',
+      messages(resultBlock(text('x', marker()))),
+      { ...sys(3), cache_control: marker() },
+      'too_many_breakpoints',
+    ],
+  ])('%s', (_name, msgs, extra, reason) => {
+    expect(plan(msgs, extra)).toEqual({ kind: 'skip', reason });
+  });
+
+  it('内层和外层都标在同一个 tool_result 上:各占一个名额,写入只写一次', () => {
+    const result = plan(
+      messages(resultBlock(text('x', marker('1h')), marker('1h')), later),
+      sys(2, '1h'),
+    );
+    expect(result.kind).toBe('simulate');
+    const profile = (result as { profile: CacheSimProfile }).profile;
+    expect(profile.breakpoints.filter((b) => b.position === lastBlockOf(profile, 2))).toEqual([
+      { position: lastBlockOf(profile, 2), ttl: '1h' },
+    ]);
+    expect(plan(messages(resultBlock(text('x', marker()), marker()), later), sys(3))).toEqual({
+      kind: 'skip',
+      reason: 'too_many_breakpoints',
+    });
+  });
+});
+
 describe('哈希签名', () => {
   const body = (extra: Json = {}) => ({
     model: MODEL,

@@ -11,10 +11,14 @@
  * - A marker is `{type: 'ephemeral'}` with an optional `ttl` of `'5m'` (the default) or `'1h'`.
  *   Anything else is a request Anthropic rejects; the simulation skips such a request instead of
  *   answering 400 for it.
+ * - Any content block may carry a marker, blocks nested in a `tool_result`'s content included.
+ *   A nested marker counts toward the limit and is validated like any other; it sits at the
+ *   position of its `tool_result`, after the markers nested before it and before the
+ *   `tool_result`'s own.
  * - At most {@link MAX_CACHE_BREAKPOINTS} breakpoints. The top-level `cache_control` (automatic
  *   caching) lands on the last block that can carry a marker and takes one slot. When that block
- *   already has an explicit marker with the same TTL, the top-level one is a no-op; a different
- *   TTL there is rejected.
+ *   already has an explicit marker of its own with the same TTL, the top-level one is a no-op; a
+ *   different TTL there is rejected. A marker nested in that block is not its own marker.
  * - Longer TTLs come first: in prompt order, no 1h breakpoint after a 5m one.
  * - Thinking, redacted thinking and empty text blocks cannot carry a marker.
  * - Each breakpoint walks back at most {@link CACHE_LOOKBACK_POSITIONS} positions to find an
@@ -62,7 +66,8 @@ export function canCarryMarker(block: Readonly<Record<string, unknown>>): boolea
 
 /**
  * A block without its marker, for hashing: a marker moving from one request to the next does
- * not change the prompt. Blocks nested in a `tool_result` lose theirs too.
+ * not change the prompt. Blocks nested in a `tool_result` lose theirs too (they still count as
+ * breakpoints, see `profile.ts`).
  */
 export function withoutCacheControl(
   block: Readonly<Record<string, unknown>>,
@@ -91,6 +96,11 @@ export interface CacheBreakpoint {
   readonly ttl: CacheTtl;
 }
 
+/** A marker as the request wrote it. `inner`: on a block nested in the `tool_result` there. */
+export interface RequestMarker extends CacheBreakpoint {
+  readonly inner: boolean;
+}
+
 export type BreakpointRejection = 'too_many_breakpoints' | 'ttl_order' | 'ttl_conflict';
 
 export type BreakpointResolution =
@@ -98,21 +108,23 @@ export type BreakpointResolution =
   | { readonly kind: 'rejected'; readonly reason: BreakpointRejection };
 
 /**
- * The request's breakpoint set, before the simulation's own n-1 and threshold rules.
+ * The request's breakpoint set, before the simulation's own n-1 and threshold rules. A position
+ * may appear more than once (a `tool_result` with nested markers).
  *
  * `explicit` are the block markers in prompt order. `automatic` is the top-level marker placed on
  * its target position, or undefined when there is none or no block can carry it.
  */
 export function resolveBreakpoints(
-  explicit: readonly CacheBreakpoint[],
+  explicit: readonly RequestMarker[],
   automatic: CacheBreakpoint | undefined,
 ): BreakpointResolution {
-  let all = [...explicit];
+  let all: CacheBreakpoint[] = explicit.map(({ position, ttl }) => ({ position, ttl }));
   if (automatic !== undefined) {
-    const there = explicit.find((b) => b.position === automatic.position);
-    if (there === undefined) {
+    const own = explicit.find((m) => m.position === automatic.position && !m.inner);
+    if (own === undefined) {
+      // Stable sort: after any nested markers at the same position.
       all = [...all, automatic].sort((a, b) => a.position - b.position);
-    } else if (there.ttl !== automatic.ttl) {
+    } else if (own.ttl !== automatic.ttl) {
       return { kind: 'rejected', reason: 'ttl_conflict' };
     }
   }

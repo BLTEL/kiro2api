@@ -59,6 +59,7 @@ import {
   canCarryMarker,
   minCacheableTokens,
   parseCacheControl,
+  type RequestMarker,
   resolveBreakpoints,
   withoutCacheControl,
 } from './protocol.js';
@@ -135,25 +136,53 @@ function isRecord(value: unknown): value is Json {
 // Segments: what each position hashes and counts
 // ---------------------------------------------------------------------------
 
+/** A marker on a segment; `inner` when it sits on a block nested in a `tool_result`. */
+interface SegmentMarker {
+  readonly ttl: CacheTtl;
+  readonly inner: boolean;
+}
+
 interface Segment {
   readonly kind: CachePositionKind;
   readonly messageIndex: number | undefined;
   /** Hashed (sorted-key JSON); never carries `cache_control`. */
   readonly signature: Json;
-  readonly marker: CacheTtl | undefined;
+  /** In prompt order: markers nested in a `tool_result` first, then the block's own. */
+  readonly markers: readonly SegmentMarker[];
   /** Whether the top-level marker may land here. */
   readonly canCarry: boolean;
 }
 
-/** A block's own marker, or the reason the request cannot be simulated. */
-function blockMarker(
-  block: Json,
-): { ok: true; marker: CacheTtl | undefined } | { ok: false; reason: CacheSimSkipReason } {
+type MarkerScan =
+  | { readonly ok: true; readonly markers: readonly SegmentMarker[] }
+  | { readonly ok: false; readonly reason: CacheSimSkipReason };
+
+/** One block's marker, validated. */
+function ownMarker(block: Json, inner: boolean): MarkerScan {
   const parsed = parseCacheControl(block.cache_control);
   if (parsed.kind === 'invalid') return { ok: false, reason: 'invalid_cache_control' };
-  if (parsed.kind === 'none') return { ok: true, marker: undefined };
+  if (parsed.kind === 'none') return { ok: true, markers: [] };
   if (!canCarryMarker(block)) return { ok: false, reason: 'uncacheable_block' };
-  return { ok: true, marker: parsed.ttl };
+  return { ok: true, markers: [{ ttl: parsed.ttl, inner }] };
+}
+
+/**
+ * A content block's markers: those on blocks nested in a `tool_result`'s content, then its own.
+ * Any invalid one is the reason the request cannot be simulated.
+ */
+function blockMarkers(block: Json): MarkerScan {
+  const markers: SegmentMarker[] = [];
+  if (block.type === 'tool_result' && Array.isArray(block.content)) {
+    for (const part of block.content) {
+      if (!isRecord(part)) continue;
+      const scan = ownMarker(part, true);
+      if (!scan.ok) return scan;
+      markers.push(...scan.markers);
+    }
+  }
+  const own = ownMarker(block, false);
+  if (!own.ok) return own;
+  return { ok: true, markers: [...markers, ...own.markers] };
 }
 
 function containsImage(block: Json): boolean {
@@ -172,13 +201,13 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
   if (!Array.isArray(tools)) return 'invalid_body';
   for (const tool of tools) {
     if (!isRecord(tool)) return 'invalid_body';
-    const parsed = parseCacheControl(tool.cache_control);
-    if (parsed.kind === 'invalid') return 'invalid_cache_control';
+    const scan = ownMarker(tool, false);
+    if (!scan.ok) return scan.reason;
     segments.push({
       kind: 'tool',
       messageIndex: undefined,
       signature: { k: 'tool', v: withoutCacheControl(tool) },
-      marker: parsed.kind === 'marker' ? parsed.ttl : undefined,
+      markers: scan.markers,
       canCarry: true,
     });
   }
@@ -199,13 +228,13 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
       block = { ...raw, text: raw.text.slice(newline + 1) };
       if (block.text === '') continue;
     }
-    const marker = blockMarker(block);
-    if (!marker.ok) return marker.reason;
+    const scan = ownMarker(block, false);
+    if (!scan.ok) return scan.reason;
     segments.push({
       kind: 'system',
       messageIndex: undefined,
       signature: { k: 'system', v: withoutCacheControl(block) },
-      marker: marker.marker,
+      markers: scan.markers,
       canCarry: canCarryMarker(block),
     });
   }
@@ -223,14 +252,14 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
     else return 'invalid_body';
     for (const block of parts) {
       if (!isRecord(block)) return 'invalid_body';
-      const marker = blockMarker(block);
-      if (!marker.ok) return marker.reason;
+      const scan = blockMarkers(block);
+      if (!scan.ok) return scan.reason;
       if (containsImage(block)) hasImages = true;
       blocks.push({
         kind: 'block',
         messageIndex: index,
         signature: { k: 'block', r: message.role, v: withoutCacheControl(block) },
-        marker: marker.marker,
+        markers: scan.markers,
         canCarry: canCarryMarker(block),
       });
     }
@@ -249,7 +278,7 @@ function collectSegments(body: Json): Segment[] | CacheSimSkipReason {
         images: hasImages,
       },
     },
-    marker: undefined,
+    markers: [],
     canCarry: false,
   });
   return [...segments, ...blocks];
@@ -385,10 +414,9 @@ function buildProfile(body: unknown): CacheSimPlan {
   const top = parseCacheControl(body.cache_control);
   if (top.kind === 'invalid') return skip('invalid_cache_control');
 
-  const explicit: CacheBreakpoint[] = [];
-  segments.forEach((segment, position) => {
-    if (segment.marker !== undefined) explicit.push({ position, ttl: segment.marker });
-  });
+  const explicit: RequestMarker[] = segments.flatMap((segment, position) =>
+    segment.markers.map(({ ttl, inner }) => ({ position, ttl, inner })),
+  );
   let automatic: CacheBreakpoint | undefined;
   if (top.kind === 'marker') {
     const target = segments.findLastIndex((segment) => segment.canCarry);
