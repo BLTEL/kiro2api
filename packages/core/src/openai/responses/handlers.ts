@@ -43,6 +43,7 @@ import type { ResponsesRequest } from './types.js';
  * 独立会话——自己的 conversationId、`rootConversationId` 指向父会话、顶层 `agentMode` 换成子
  * agent 的——所以 `thread-id` 与 key 不同的请求按 subagent 会话映射。根线程只看 key,与 Chat 端点派生出同一个 id。没有 key 时不单凭
  * `thread-id` 认会话:那是 Codex 私有头,不是协议里的会话声明。
+ * 多 Key 模式下这里给出的键在派生前还要按客户端 Key 分域(converter 的 `scopeSessionKeys`)。
  */
 export function responsesSession(
   promptCacheKey: unknown,

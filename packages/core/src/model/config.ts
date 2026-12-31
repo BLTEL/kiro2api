@@ -25,6 +25,11 @@ export interface Config {
   accountsFile?: string;
   /** SQLite file for the `/admin` request log. Defaults to `requests.db` next to the accounts file. */
   requestLogFile?: string;
+  /**
+   * JSON file of the client keys besides `apiKey` (`keys/client-key-store.ts`). Pool mode with an
+   * admin key only; defaults to `client-keys.json` next to the accounts file.
+   */
+  clientKeysFile?: string;
   /** Days of request log to keep (default 30). 0 turns the request log off. Pool mode with an admin key only. */
   requestLogDays: number;
   /**
